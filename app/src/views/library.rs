@@ -7,6 +7,7 @@ use rune::{Color, Cursor, Cx, El, GrowthSpec, Live, ScrollSpec, col, el, icon, r
 use soul_player_host::{BrowseAxis, TrackView};
 
 use crate::State;
+use crate::plural::tn;
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::icons;
@@ -112,6 +113,79 @@ pub(crate) fn page_search_bar(page: &str, search: El, trailing: Option<El>) -> E
         bar = bar.child(trailing);
     }
     bar
+}
+
+/// Count of library tracks flagged for metadata review (the exact predicate
+/// [`crate::metadata_manager::MetadataManager::rebuild`] groups by), computed
+/// fresh over `s.library` each call: a single cheap pass, not memoized, since
+/// it only runs once per render of the (compact) banner below, never per row.
+fn needs_metadata_count(s: &State) -> usize {
+    s.library
+        .iter()
+        .filter(|t| crate::metadata_manager::needs_metadata(t))
+        .count()
+}
+
+/// A dismissible banner atop the Tracks list: "N tracks need metadata" plus a
+/// one-press "Review" that jumps into the Metadata Manager
+/// ([`crate::Route::Metadata`]), mirroring how the sidebar nav gets there
+/// ([`crate::navigate_top_level`]). `None` when nothing needs review, or the
+/// user already dismissed it this session (`State::metadata_banner_dismissed`,
+/// runtime-only: a relaunch shows it again while the count is still nonzero).
+fn needs_metadata_banner(s: &State, p: &Palette) -> Option<El> {
+    if s.metadata_banner_dismissed {
+        return None;
+    }
+    let count = needs_metadata_count(s);
+    if count == 0 {
+        return None;
+    }
+    Some(
+        row()
+            .key("library-metadata-banner")
+            .center_y()
+            .gap(space::SM)
+            .mx(space::PANE)
+            .mb(space::SM)
+            .px(space::MD)
+            .py(space::SM)
+            .radius(radius::MD)
+            .fill(p.accent.alpha(0.12))
+            .child(icon(&icons::INFO, 16.0).color(p.accent))
+            .child(
+                text(tn("library.needsMetadata", count))
+                    .font(type_::BODY)
+                    .color(p.fg)
+                    .grow(1.0)
+                    .wrap(),
+            )
+            .child(
+                el().key("library-metadata-review")
+                    .role("button")
+                    .label(t!("library.reviewMetadata").to_string())
+                    .focusable(true)
+                    .px(space::MD)
+                    .py(space::XS)
+                    .radius(radius::SM)
+                    .fill(p.accent)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .child(text(t!("library.reviewMetadata").to_string()).color(p.bg))
+                    .on_press(|s: &mut State| {
+                        crate::navigate_top_level(s, crate::Route::Metadata);
+                    }),
+            )
+            .child(
+                el().key("library-metadata-dismiss")
+                    .role("button")
+                    .label(t!("library.dismissMetadataBanner").to_string())
+                    .help(t!("library.dismissMetadataBanner").to_string())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .child(icon(&icons::X, 14.0).color(p.text_secondary))
+                    .on_press(|s: &mut State| s.metadata_banner_dismissed = true),
+            ),
+    )
 }
 
 /// The FORMAT badge's codec-family color: lossless containers (FLAC/WAV/AIFF/
@@ -384,6 +458,11 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(search_bar(s, p));
+    // A one-press entry into the Metadata Manager, only while there is
+    // something to review and the user hasn't dismissed it this session.
+    if let Some(banner) = needs_metadata_banner(s, p) {
+        page = page.child(banner);
+    }
     // The sort-pill bar is revealed by the top bar's "Sort" toggle, so the Tracks
     // page opens clean like the other browse pages rather than showing a row of
     // pills by default.
@@ -609,6 +688,69 @@ mod tests {
         assert!(contains_ci("Björk", "björk"));
         assert!(contains_ci("ПЕСНЯ", "песня"));
         assert!(!contains_ci("café", "tea"));
+    }
+
+    /// The "N tracks need metadata" banner shows above the Tracks list exactly
+    /// when a candidate exists (a blank-artist track here), is absent from a
+    /// fully-tagged library, and, once dismissed, stays gone for the rest of
+    /// the session even though the candidate is still there.
+    #[test]
+    fn needs_metadata_banner_shows_only_while_a_candidate_exists_and_is_not_dismissed() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        fn render(s: State) -> Runtime<State> {
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(s, test_view, (1400.0, 720.0), env);
+            rt.frame(0.0);
+            rt
+        }
+
+        let _locale = crate::config::use_test_locale("en");
+
+        // A fully-tagged library: nothing to review, no banner.
+        let mut tagged = State::new(soul_player_host::PlayerHandle::offline());
+        tagged.library = vec![tv(1, Some("FLAC"))];
+        let rt = render(tagged);
+        assert!(
+            rt.find("library-metadata-banner").is_none(),
+            "a fully-tagged library shows no banner"
+        );
+
+        let review_library = || {
+            vec![
+                TrackView {
+                    artist: None,
+                    ..tv(1, Some("FLAC"))
+                },
+                tv(2, Some("MP3")),
+            ]
+        };
+
+        // A blank-artist track is a review candidate: the banner shows.
+        let mut needs_review = State::new(soul_player_host::PlayerHandle::offline());
+        needs_review.library = review_library();
+        let rt = render(needs_review);
+        assert!(
+            rt.find("library-metadata-banner").is_some(),
+            "a candidate in the library shows the banner"
+        );
+        assert!(rt.find("library-metadata-review").is_some());
+
+        // Dismissing it hides the banner even though the same candidate remains.
+        let mut dismissed = State::new(soul_player_host::PlayerHandle::offline());
+        dismissed.library = review_library();
+        dismissed.metadata_banner_dismissed = true;
+        let rt = render(dismissed);
+        assert!(
+            rt.find("library-metadata-banner").is_none(),
+            "a dismissed banner stays hidden this session"
+        );
     }
 
     /// End to end through the real Tracks table: a seeded library with a

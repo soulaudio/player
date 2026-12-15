@@ -260,6 +260,7 @@ pub(crate) use appearance::*;
 mod audio;
 pub(crate) use audio::*;
 mod history;
+mod metadata;
 mod radio;
 
 /// Music Data: the watched-folder set (+ Add Source / Rescan, one row per
@@ -1793,7 +1794,8 @@ pub fn settings_page(s: &State, p: &Palette, cx: &Cx<State>, vp: crate::ui::View
                 .gap(space::LG)
                 .child(music_data_card(s, p))
                 .child(history::listening_history_card(s, p))
-                .child(radio::radio_card(s, p));
+                .child(radio::radio_card(s, p))
+                .child(metadata::metadata_card(s, p));
             // The Missing files card only shows when something is actually missing,
             // so the Sources page stays uncluttered on a healthy library.
             if !s.missing.is_empty() {

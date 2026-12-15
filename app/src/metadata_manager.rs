@@ -247,6 +247,17 @@ impl Default for MetadataManager {
     }
 }
 
+/// Whether `view` is flagged for metadata review: at least one Tier-1 field
+/// was path-inferred ([`TrackView::inferred`] non-zero), or its artist/album
+/// is blank (no tag, and nothing inferred for it either, so no field guess
+/// would otherwise surface it). Factored out of [`MetadataManager::rebuild`]
+/// so the Library view's "N tracks need metadata" banner
+/// ([`crate::views::library::track_list`]) counts by the EXACT same rule the
+/// Manager groups by, the two can never drift apart.
+pub(crate) fn needs_metadata(view: &TrackView) -> bool {
+    view.inferred != 0 || view.artist.is_none() || view.album.is_none()
+}
+
 /// A human-readable identity for a review row, built from whichever Tier-1
 /// fields `track` actually has: `"Artist - Album - Title"`, degrading
 /// gracefully as fields are missing, down to a bare `"Untitled"` for a track
@@ -282,7 +293,7 @@ impl MetadataManager {
     pub(crate) fn rebuild(&mut self, library: &[TrackView]) {
         self.candidates = library
             .iter()
-            .filter(|t| t.inferred != 0 || t.artist.is_none() || t.album.is_none())
+            .filter(|t| needs_metadata(t))
             .map(Self::build_candidate)
             .collect();
         self.dirty = false;
@@ -406,6 +417,46 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// The standalone predicate the Library banner reuses: true for an
+    /// inferred field or a blank artist/album, false for a fully-tagged track.
+    /// Mirrors `rebuild_includes_only_inferred_or_unresolved_tracks` below
+    /// one level down (the predicate itself, not `rebuild`'s use of it), so a
+    /// future edit to one without the other fails loudly.
+    #[test]
+    fn needs_metadata_true_for_inferred_or_blank_false_for_fully_tagged() {
+        let fully_tagged = TrackView {
+            audio_key: 1,
+            title: Some("Tagged".into()),
+            artist: Some(Arc::from("An Artist")),
+            album: Some(Arc::from("An Album")),
+            inferred: 0,
+            confidence: 0,
+            ..Default::default()
+        };
+        assert!(!needs_metadata(&fully_tagged));
+
+        let inferred_title = TrackView {
+            inferred: field_bits::TITLE,
+            ..fully_tagged.clone()
+        };
+        assert!(
+            needs_metadata(&inferred_title),
+            "an inferred field flags it"
+        );
+
+        let blank_artist = TrackView {
+            artist: None,
+            ..fully_tagged.clone()
+        };
+        assert!(needs_metadata(&blank_artist), "a blank artist flags it");
+
+        let blank_album = TrackView {
+            album: None,
+            ..fully_tagged
+        };
+        assert!(needs_metadata(&blank_album), "a blank album flags it");
+    }
 
     /// A fully-tagged track (nothing inferred, nothing blank) is never a
     /// candidate; a track with an inferred field, and one with a blank

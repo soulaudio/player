@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use soul_player_host::{
-    Band, BandKind, DspChain, DspUnit, EqUnit, Identity, MAX_BANDS, Metadata, Profile, ProfileSet,
-    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, TrackLoudness,
+    Band, BandKind, DspChain, DspUnit, EqUnit, Identity, MAX_BANDS, MetaDest, Metadata, Profile,
+    ProfileSet, ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanStatePersister, TrackLoudness,
     default_bands,
 };
 // The persisted profile/chain exchange format now lives in the shared `soul-audio-dsp`
@@ -294,6 +294,19 @@ struct Config {
     /// `album_artists_only` on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artist_credit_view: Option<ArtistCreditView>,
+    /// Settings -> Music Data: the Metadata Manager's default write destination for a
+    /// FRESH review session: `"overlay"` | `"embed"` | `"both"`. Stored as a token rather
+    /// than the host's `MetaDest` directly (`soul-player-host` carries no serde dependency
+    /// for its own types); mapped at the `load_`/`save_metadata_default_dest` boundary.
+    /// Default `"overlay"`, the safe, reversible choice.
+    #[serde(default = "default_metadata_default_dest")]
+    metadata_default_dest: String,
+    /// Settings -> Music Data: keep a `.bak` of each original file when the Metadata
+    /// Manager writes to the Embed/Both destination. Default on: the embed write is
+    /// otherwise irreversible, so losing the backup must be an explicit opt-out, not a
+    /// forgotten default.
+    #[serde(default = "default_true")]
+    metadata_embed_backup: bool,
 }
 
 /// serde field default for a bool that should default to `true` when absent from an
@@ -306,6 +319,12 @@ fn default_true() -> bool {
 /// absent from an older config.
 fn default_history_retention() -> String {
     "off".into()
+}
+
+/// serde field default for `metadata_default_dest`: `"overlay"` (the safe,
+/// reversible destination) when absent from an older config.
+fn default_metadata_default_dest() -> String {
+    "overlay".into()
 }
 
 /// Settings → Appearance: which artist credits the Artists list groups by (Roon-style).
@@ -496,6 +515,8 @@ impl Default for Config {
             history_retention: "off".into(),
             album_artists_only: false,
             artist_credit_view: None,
+            metadata_default_dest: "overlay".into(),
+            metadata_embed_backup: true,
         }
     }
 }
@@ -1025,6 +1046,52 @@ pub fn save_radio_autoplay(on: bool) {
     let mut c = load();
     c.radio_autoplay = on;
     save(&c);
+}
+
+/// Map a [`MetaDest`] to its persisted token; see `metadata_default_dest`'s
+/// doc for why this crosses the boundary as a string.
+fn meta_dest_to_token(dest: MetaDest) -> &'static str {
+    match dest {
+        MetaDest::Overlay => "overlay",
+        MetaDest::Embed => "embed",
+        MetaDest::Both => "both",
+    }
+}
+
+/// The inverse of [`meta_dest_to_token`]; an unrecognized (or pre-feature)
+/// token loads as `Overlay`, the safe default.
+fn meta_dest_from_token(token: &str) -> MetaDest {
+    match token {
+        "embed" => MetaDest::Embed,
+        "both" => MetaDest::Both,
+        _ => MetaDest::Overlay,
+    }
+}
+
+/// Settings -> Music Data: the Metadata Manager's default write destination for a
+/// fresh review session. Default `Overlay`.
+pub fn load_metadata_default_dest() -> MetaDest {
+    meta_dest_from_token(&load().metadata_default_dest)
+}
+
+/// Persist the Metadata Manager's default write destination.
+pub fn save_metadata_default_dest(dest: MetaDest) {
+    let mut cfg = load();
+    cfg.metadata_default_dest = meta_dest_to_token(dest).to_string();
+    save(&cfg);
+}
+
+/// Settings -> Music Data: keep a `.bak` when the Metadata Manager embeds edits into a
+/// file. Default `true`.
+pub fn load_metadata_embed_backup() -> bool {
+    load().metadata_embed_backup
+}
+
+/// Persist the embed-backup preference.
+pub fn save_metadata_embed_backup(on: bool) {
+    let mut cfg = load();
+    cfg.metadata_embed_backup = on;
+    save(&cfg);
 }
 
 /// Settings -> Music Data: report remote-source plays to their server. Default `false`.
@@ -2578,6 +2645,8 @@ mod tests {
             history_retention: "1y".into(),
             album_artists_only: true,
             artist_credit_view: Some(ArtistCreditView::Performers),
+            metadata_default_dest: "embed".into(),
+            metadata_embed_backup: false,
         };
         let body = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&body).unwrap();
@@ -2618,6 +2687,11 @@ mod tests {
             back.artist_credit_view,
             Some(ArtistCreditView::Performers),
             "artist-credit view round-trips"
+        );
+        assert_eq!(back.metadata_default_dest, "embed");
+        assert!(
+            !back.metadata_embed_backup,
+            "embed-backup preference round-trips"
         );
     }
 
@@ -2712,6 +2786,41 @@ mod tests {
         // deserialize to `false` (close still quits), not surprise users.
         let back: Config = toml::from_str("theme = 'dark'\n").unwrap();
         assert!(!back.minimize_to_tray && !back.tray_hint_seen);
+    }
+
+    #[test]
+    fn metadata_default_dest_round_trips_and_defaults_to_overlay() {
+        let _g = use_test_config_dir();
+        assert_eq!(
+            load_metadata_default_dest(),
+            MetaDest::Overlay,
+            "the safe, reversible default"
+        );
+        save_metadata_default_dest(MetaDest::Embed);
+        assert_eq!(load_metadata_default_dest(), MetaDest::Embed);
+        save_metadata_default_dest(MetaDest::Both);
+        assert_eq!(load_metadata_default_dest(), MetaDest::Both);
+        save_metadata_default_dest(MetaDest::Overlay);
+        assert_eq!(load_metadata_default_dest(), MetaDest::Overlay);
+    }
+
+    #[test]
+    fn metadata_embed_backup_defaults_on_and_round_trips() {
+        let _g = use_test_config_dir();
+        assert!(load_metadata_embed_backup(), "backups are kept by default");
+        save_metadata_embed_backup(false);
+        assert!(!load_metadata_embed_backup());
+        save_metadata_embed_backup(true);
+        assert!(load_metadata_embed_backup());
+    }
+
+    #[test]
+    fn a_config_written_before_metadata_settings_loads_the_safe_defaults() {
+        // Older configs / the e2e harness write no metadata keys: default to the
+        // reversible overlay destination with backups kept.
+        let back: Config = toml::from_str("theme = 'dark'\n").unwrap();
+        assert_eq!(back.metadata_default_dest, "overlay");
+        assert!(back.metadata_embed_backup);
     }
 
     #[test]

@@ -1002,6 +1002,22 @@ struct State {
     /// navigation into the Manager's review view (`views::metadata::page`), via
     /// the `Route::Metadata` hook in `navigate_to`/`navigate_top_level`.
     pub(crate) metadata_mgr: metadata_manager::MetadataManager,
+    /// Settings -> Music Data: the Metadata Manager's default write destination,
+    /// seeded into `metadata_mgr.dest` once, at [`State::new`]. Persisted; changing
+    /// it never touches an already-open review session's live choice (only the
+    /// NEXT fresh one), so it can't yank the destination out from under an
+    /// in-progress Apply.
+    pub(crate) metadata_default_dest: MetaDest,
+    /// Settings -> Music Data: keep a `.bak` of each original file when the
+    /// Metadata Manager writes to the Embed/Both destination. Persisted, default
+    /// on. NOTE: v1 only persists and displays this preference; the host's
+    /// `EmbedWriter` (`apply_embed_edits`) still writes `make_backup: true`
+    /// unconditionally, so turning this off does not yet skip the backup.
+    pub(crate) metadata_embed_backup: bool,
+    /// Whether the Library "N tracks need metadata" banner
+    /// ([`views::library::track_list`]) has been dismissed. Session-only (not
+    /// persisted): a relaunch shows it again while any track still needs review.
+    pub(crate) metadata_banner_dismissed: bool,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1948,7 +1964,13 @@ impl State {
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
             hidden,
-            metadata_mgr: metadata_manager::MetadataManager::default(),
+            metadata_mgr: metadata_manager::MetadataManager {
+                dest: config::load_metadata_default_dest(),
+                ..metadata_manager::MetadataManager::default()
+            },
+            metadata_default_dest: config::load_metadata_default_dest(),
+            metadata_embed_backup: config::load_metadata_embed_backup(),
+            metadata_banner_dismissed: false,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -5239,6 +5261,23 @@ pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
 pub(crate) fn set_radio_autoplay(s: &mut State, on: bool) {
     s.radio_autoplay = on;
     config::save_radio_autoplay(on);
+}
+
+/// Set + persist the Metadata Manager's default write destination (Settings ->
+/// Music Data). Only seeds a FRESH review session going forward
+/// (`State::new`/the next time `metadata_default_dest` is read); an already-open
+/// session's live `metadata_mgr.dest` is untouched, see `State::metadata_default_dest`.
+pub(crate) fn set_metadata_default_dest(s: &mut State, dest: MetaDest) {
+    s.metadata_default_dest = dest;
+    config::save_metadata_default_dest(dest);
+}
+
+/// Set + persist whether an Embed/Both write keeps a `.bak` of each original file
+/// (Settings -> Music Data). See `State::metadata_embed_backup`'s doc: v1
+/// persists/displays this only, the host's embed writer still always backs up.
+pub(crate) fn set_metadata_embed_backup(s: &mut State, on: bool) {
+    s.metadata_embed_backup = on;
+    config::save_metadata_embed_backup(on);
 }
 
 /// Set + persist whether listening history is recorded at all (Settings -> Music

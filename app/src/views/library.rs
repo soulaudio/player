@@ -127,9 +127,8 @@ fn needs_metadata_count(s: &State) -> usize {
 }
 
 /// A dismissible banner atop the Tracks list: "N tracks need metadata" plus a
-/// one-press "Review" that jumps into the Metadata Manager
-/// ([`crate::Route::Metadata`]), mirroring how the sidebar nav gets there
-/// ([`crate::navigate_top_level`]). `None` when nothing needs review, or the
+/// one-press "Review" that opens the Metadata Manager's "Fix Tags" modal
+/// ([`crate::open_metadata_manager`]). `None` when nothing needs review, or the
 /// user already dismissed it this session (`State::metadata_banner_dismissed`,
 /// runtime-only: a relaunch shows it again while the count is still nonzero).
 fn needs_metadata_banner(s: &State, p: &Palette) -> Option<El> {
@@ -172,7 +171,7 @@ fn needs_metadata_banner(s: &State, p: &Palette) -> Option<El> {
                     .cursor(Cursor::Pointer)
                     .child(text(t!("library.reviewMetadata").to_string()).color(p.bg))
                     .on_press(|s: &mut State| {
-                        crate::navigate_top_level(s, crate::Route::Metadata);
+                        crate::open_metadata_manager(s);
                     }),
             )
             .child(

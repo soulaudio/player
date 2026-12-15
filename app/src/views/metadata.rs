@@ -1,24 +1,27 @@
-//! The Metadata Manager's full-window review view ("Fix Tags"): the library's
-//! path-inferred / unresolved tracks as a virtualized, scrollable list of review
-//! candidates grouped by folder/album, each candidate showing its inferred fields
-//! (`current -> guessed`) with a confidence chip and a per-field accept checkbox.
+//! The Metadata Manager's "Fix Tags" modal workspace: a dismissible overlay (a
+//! task you enter, finish, and leave, not a sidebar route) built around a
+//! **preview grid** of the library's path-inferred / unresolved tracks. Rows are
+//! files grouped by folder/album; columns are the fields users most often need
+//! (Title / Artist / Album) plus a confidence column; the rarer fields
+//! (Album-artist / Year / Track / Disc) live behind a per-row expander.
 //!
-//! It renders the candidates derived by
-//! [`crate::metadata_manager::MetadataManager::rebuild`] and lets the user toggle
-//! each guess's acceptance ([`toggle_field`](crate::metadata_manager::MetadataManager::toggle_field),
-//! and the group-scoped [`set_group_accepted`](crate::metadata_manager::MetadataManager::set_group_accepted)),
-//! then choose a write destination and Apply the accepted guesses (task C3): the
-//! header carries a themed destination picker (`Overlay` / `Embed into files` /
-//! `Both`) and an Apply button that collects
-//! [`pending_edits`](crate::metadata_manager::MetadataManager::pending_edits) and
-//! hands them to the host write seam (via `crate::request_metadata_apply`), gating
-//! the file-touching destinations behind a confirm ([`confirm_overlay`]). The
-//! last batch's result shows back in the header. The editable filename->tag
-//! pattern input is still out of scope for v1 (core auto-infers it).
+//! The toolbar carries a search filter, a confidence filter (All / High /
+//! Med+), bulk actions (Select all / Accept all High-confidence / Clear) scoped
+//! to the filtered set, the write-destination picker (`Overlay` / `Embed` /
+//! `Both`), and Apply. Acceptance is per field: click a cell to take/drop that
+//! one guess, the row checkbox takes/drops the whole file, a group header takes
+//! a folder, and the toolbar bulk acts on everything currently visible. The
+//! file-touching destinations (`Embed`/`Both`) still gate behind a confirm
+//! ([`confirm_overlay`]); `Overlay` is reversible and applies directly.
+//!
+//! Only presentation lives here. The candidate derivation + acceptance model is
+//! [`crate::metadata_manager::MetadataManager`]; the write seam is
+//! [`soul_player_host::PlayerHandle::apply_metadata_edits`], reached through
+//! `crate::request_metadata_apply`.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
@@ -26,45 +29,62 @@ use rune::{Color, Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, icon, row, te
 use soul_player_host::{MetaDest, WriteReport};
 
 use crate::State;
-use crate::metadata_manager::{Candidate, Conf, FieldGuess, UiField};
+use crate::metadata_manager::{Candidate, Conf, UiField};
 use crate::theme::Palette;
-use crate::ui::{fx, radius, space, type_};
+use crate::ui::{Viewport, fx, radius, space, type_};
 use crate::views::dialog;
 use crate::views::icons;
+use crate::views::library;
 use crate::views::scrollbar;
 
-/// A candidate card's estimated height (title + a couple of field rows + padding),
-/// the stride `virtual_rows` windows by until rows are measured. Group headers are
-/// shorter; the single estimate is fine, the list measures real heights after.
-const CARD_EST_H: f32 = 132.0;
+/// The modal card's maximum width: a bounded workspace column (it fills the
+/// padded scrim up to here, then caps), so the grid stays readable on a wide
+/// monitor rather than stretching edge to edge.
+const MODAL_MAX_W: f32 = 1100.0;
 
-/// One flat entry in the virtualized review list. The list is a sequence of
-/// folder/album group headers each followed by that group's candidate cards; the
-/// header carries the candidate indices it spans, so its "accept all / none" acts
-/// on that group alone (see [`MetadataManager::set_group_accepted`]).
+/// A grid row's estimated height, the stride `virtual_rows` windows by until
+/// rows are measured. A file row is one line; an expanded row is taller, and the
+/// list re-measures real heights after first paint.
+const ROW_EST_H: f32 = 40.0;
+
+// Grid column sizing, shared by the header and every file row so the columns
+// line up. The three text columns grow (sharing the flexible width); the
+// fixed-width columns (select / confidence / expander) are untouched by growth.
+// These are plain element widths (`.w`), not spacing tokens, so the design-token
+// lint does not apply.
+const CHECK_W: f32 = 30.0;
+const CONF_W: f32 = 96.0;
+const CHEV_W: f32 = 30.0;
+const GROW_FILE: f32 = 2.2;
+const GROW_TITLE: f32 = 2.0;
+const GROW_ARTIST: f32 = 1.6;
+const GROW_ALBUM: f32 = 2.0;
+
+/// One flat entry in the virtualized review grid: a folder/album group header,
+/// or a file row. A group header carries the (visible) candidate indices it
+/// spans, so its accept-all / clear acts on that group alone.
 enum MetaRow {
-    /// A folder/album group header: its display label and the indices (into
-    /// `State::metadata_mgr.candidates`) of the candidates it groups.
     Group { label: String, indices: Rc<[usize]> },
-    /// One candidate card: its index into `candidates` (for the toggle handlers)
-    /// and its stable `audio_key` (for the row key).
-    Candidate { idx: usize, audio_key: u64 },
+    File { idx: usize, audio_key: u64 },
 }
 
-/// Flatten the review session into grouped rows: candidates clustered by album
-/// (the "folder/album" the review is grouped under), in first-seen library order,
-/// each cluster preceded by a group header. `TrackView` carries the album but a
-/// [`Candidate`] does not, so the album is looked up once per build from the live
-/// library by the candidate's stable `audio_key`.
-fn build_rows(s: &State) -> Vec<MetaRow> {
+/// Flatten the filtered review session into grouped rows: the `visible`
+/// candidate indices clustered by album (looked up once from the live library by
+/// each candidate's stable `audio_key`), in first-seen order, each cluster
+/// preceded by a header carrying that group's visible indices.
+fn build_rows(s: &State, visible: &[usize]) -> Vec<MetaRow> {
     let cands = &s.metadata_mgr.candidates;
-    if cands.is_empty() {
+    if visible.is_empty() {
         return Vec::new();
     }
     let unknown = || t!("library.unknown").to_string();
-    // The album name for each candidate's `audio_key` (one pass over the library;
-    // only candidate keys are kept, so the map is candidate-sized, not library-sized).
-    let keys: HashSet<u64> = cands.iter().map(|c| c.audio_key).collect();
+    // The album label for each visible candidate's audio_key (one pass over the
+    // library, keeping only the visible keys).
+    let keys: std::collections::HashSet<u64> = visible
+        .iter()
+        .filter_map(|&i| cands.get(i))
+        .map(|c| c.audio_key)
+        .collect();
     let mut album_by_key: HashMap<u64, String> = HashMap::with_capacity(keys.len());
     for t in &s.library {
         if keys.contains(&t.audio_key) {
@@ -76,10 +96,10 @@ fn build_rows(s: &State) -> Vec<MetaRow> {
             album_by_key.entry(t.audio_key).or_insert(album);
         }
     }
-    // Group candidate indices by album, preserving first-seen (candidate) order.
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (ci, c) in cands.iter().enumerate() {
+    for &ci in visible {
+        let Some(c) = cands.get(ci) else { continue };
         let album = album_by_key
             .get(&c.audio_key)
             .cloned()
@@ -89,7 +109,7 @@ fn build_rows(s: &State) -> Vec<MetaRow> {
         }
         groups.entry(album).or_default().push(ci);
     }
-    let mut rows = Vec::with_capacity(order.len() + cands.len());
+    let mut rows = Vec::with_capacity(order.len() + visible.len());
     for album in order {
         let indices = groups.remove(&album).unwrap_or_default();
         let indices_rc: Rc<[usize]> = indices.clone().into();
@@ -98,7 +118,7 @@ fn build_rows(s: &State) -> Vec<MetaRow> {
             indices: indices_rc,
         });
         for ci in indices {
-            rows.push(MetaRow::Candidate {
+            rows.push(MetaRow::File {
                 idx: ci,
                 audio_key: cands[ci].audio_key,
             });
@@ -107,33 +127,98 @@ fn build_rows(s: &State) -> Vec<MetaRow> {
     rows
 }
 
-/// The Metadata Manager review page: a fixed header (title + summary + a disabled
-/// Apply placeholder) over a virtualized, scrollable list of candidate cards
-/// grouped by folder/album. `cx`/`scale` are part of the shared full-window page
-/// signature; this page needs neither (its list is a plain vertical column).
-pub(crate) fn page(s: &State, p: &Palette, _cx: &Cx<State>, _scale: f32) -> El {
-    let rows = build_rows(s);
+/// A cheap version stamp for the virtualized grid: changes whenever the visible
+/// row set could change (candidate count, the confidence filter, the search
+/// text, or which rows are expanded), so the virtualizer re-keys + re-measures
+/// instead of reusing stale heights/positions from a prior filter.
+fn grid_version(s: &State) -> u64 {
+    let m = &s.metadata_mgr;
+    let mut v = m.candidates.len() as u64;
+    v = v.wrapping_mul(7).wrapping_add(m.conf_filter as u64);
+    v = v.wrapping_mul(31).wrapping_add(
+        s.metadata_search
+            .text
+            .bytes()
+            .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)),
+    );
+    // Order-independent fold over the expanded set (commutative add).
+    v.wrapping_add(m.expanded.iter().fold(0u64, |a, &k| {
+        a.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }))
+}
+
+/// The Metadata Manager overlay: `None` unless the modal is open; otherwise the
+/// dimmed scrim with the "Fix Tags" workspace card (toolbar + preview grid +
+/// footer). The write-confirm for `Embed`/`Both` is a separate overlay
+/// ([`confirm_overlay`]), mounted alongside this by the root `view()`.
+pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Option<El> {
+    if !s.metadata_mgr.open {
+        return None;
+    }
+    // Responsive: fold the grid into stacked rows below the app-wide mobile
+    // breakpoint, read from the card's own measured width (first frame has none,
+    // so assume the roomy desktop grid).
+    let compact = cx
+        .layout_size("metadata-modal-card")
+        .is_some_and(|[w, _]| Viewport::from_width(w).is_mobile());
+
+    let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+    let rows = build_rows(s, &visible);
+
+    // A bounded-height card (fills the padded scrim), so the grid scrolls inside
+    // it rather than the card growing to its content and overflowing the window.
+    // `grow` is unreliable under the scrim's `center()` (the other large modals
+    // size themselves), so the card takes an explicit `h_full` of the padded
+    // backdrop instead.
+    let mut card = col()
+        .key("metadata-modal-card")
+        .focus_group()
+        .w_full()
+        .max_w(MODAL_MAX_W)
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .fill(p.bg)
+        .radius(radius::LG)
+        .border(1.0, p.border)
+        .child(header_bar(s, p))
+        .child(toolbar(s, p));
+    if !compact {
+        card = card.child(grid_header(p));
+    }
+    card = card.child(body(s, p, rows, compact)).child(footer(s, p));
+
+    // A dimmed, click/Escape-dismissable backdrop with the card centered and a
+    // margin on all four sides (the shared `dialog::scrim` pads only the sides).
+    Some(
+        col()
+            .key("metadata-modal-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .padding(space::LG)
+            .fill(Color::BLACK.alpha(0.45))
+            .instant_changes()
+            .child(card.modal(true, crate::close_metadata_manager)),
+    )
+}
+
+/// The title row: "Fix Tags", a one-line summary of how many tracks need review,
+/// and a close (✕) button at the far right.
+fn header_bar(s: &State, p: &Palette) -> El {
     let n = s.metadata_mgr.candidates.len();
-
-    let dest = s.metadata_mgr.dest;
-    let applying = s.metadata_mgr.applying;
-    // Apply is enabled only when at least one guess is accepted and no batch is in
-    // flight (so a double-press can't fire twice). `has_pending_edits` is the cheap
-    // predicate; it avoids allocating the whole edit batch every frame.
-    let apply_enabled = s.metadata_mgr.has_pending_edits() && !applying;
-    let apply_label = if applying {
-        t!("metadata.applying").to_string()
-    } else {
-        t!("metadata.apply").to_string()
-    };
-
-    let mut header = col()
+    row()
         .key("metadata-header")
+        .center_y()
+        .gap(space::SM)
         .px(space::PANE)
         .pt(space::PANE)
-        .gap(space::SM)
+        .pb(space::SM)
         .child(
             col()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(space::XXS)
                 .child(
                     text(t!("metadata.title").to_string())
@@ -142,135 +227,577 @@ pub(crate) fn page(s: &State, p: &Palette, _cx: &Cx<State>, _scale: f32) -> El {
                 )
                 .child(
                     text(t!("metadata.summary", count => n).to_string())
-                        .font(type_::BODY)
+                        .font(type_::CAPTION)
                         .color(p.text_secondary),
                 ),
         )
-        // The write-destination picker + a line describing the selected choice (so
-        // Embed is clearly labelled as writing to the user's files).
         .child(
-            col()
-                .key("metadata-dest-block")
-                .gap(space::XXS)
-                .child(
-                    text(t!("metadata.dest.label").to_string())
-                        .font(type_::CAPTION)
-                        .color(p.text_secondary),
-                )
-                .child(dest_control(p, dest))
-                .child(
-                    text(dest_hint(dest))
-                        .font(type_::CAPTION)
-                        .color(p.text_secondary)
-                        .wrap(),
-                ),
+            el().key("metadata-close")
+                .role("button")
+                .label(t!("metadata.close").to_string())
+                .focusable(true)
+                .w(CHEV_W)
+                .h(CHEV_W)
+                .radius(radius::SM)
+                .center()
+                .cursor(Cursor::Pointer)
+                .hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .child(icon(&icons::X, 16.0).color(p.text_secondary)),
         )
+}
+
+/// The toolbar: search field, confidence filter, and the bulk actions. The bulk
+/// actions scope to the *currently filtered* candidates, so "Select all" never
+/// silently touches a row hidden by the search or confidence filter.
+fn toolbar(s: &State, p: &Palette) -> El {
+    row()
+        .key("metadata-toolbar")
+        .center_y()
+        .gap(space::SM)
+        .px(space::PANE)
+        .pb(space::SM)
+        .flex_wrap()
+        .child(
+            library::search_box(
+                &s.metadata_search,
+                "metadata-search",
+                t!("metadata.searchPlaceholder").to_string(),
+                p,
+                |s: &mut State| &mut s.metadata_search,
+            )
+            .grow(1.0)
+            .max_w(library::SEARCH_MAX_W),
+        )
+        .child(conf_filter_control(s, p))
         .child(
             row()
-                .key("metadata-actions")
+                .key("metadata-bulk")
                 .center_y()
                 .gap(space::SM)
                 .flex_wrap()
                 .child(dialog::button(
-                    "metadata-apply",
-                    apply_label,
+                    "metadata-bulk-selectall",
+                    t!("metadata.bulk.selectAll").to_string(),
+                    false,
                     true,
-                    apply_enabled,
                     p,
-                    crate::request_metadata_apply,
+                    |s: &mut State| {
+                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                        s.metadata_mgr.set_group_accepted(&v, true);
+                    },
+                ))
+                .child(dialog::button(
+                    "metadata-bulk-high",
+                    t!("metadata.bulk.acceptHigh").to_string(),
+                    false,
+                    true,
+                    p,
+                    |s: &mut State| {
+                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                        s.metadata_mgr.accept_high_confidence(&v);
+                    },
+                ))
+                .child(dialog::button(
+                    "metadata-bulk-clear",
+                    t!("metadata.bulk.clear").to_string(),
+                    false,
+                    true,
+                    p,
+                    |s: &mut State| {
+                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                        s.metadata_mgr.set_group_accepted(&v, false);
+                    },
                 )),
-        );
+        )
+}
 
-    // The outcome of the last applied batch (applied count + any failures).
-    if let Some(report) = &s.metadata_mgr.last_report {
-        header = header.child(result_panel(p, report));
-    }
+/// The confidence filter: a themed segmented control over the three
+/// [`ConfFilter`](crate::metadata_manager::ConfFilter) choices.
+fn conf_filter_control(s: &State, p: &Palette) -> El {
+    use crate::metadata_manager::ConfFilter;
+    let current = s.metadata_mgr.conf_filter;
+    let seg = |key: &str, label: String, this: ConfFilter| {
+        let base = el()
+            .key(key.to_string())
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .px(space::MD)
+            .py(space::XS)
+            .radius(radius::XS)
+            .center()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.metadata_mgr.conf_filter = this);
+        if this == current {
+            base.fill(p.primary)
+                .child(text(label).font(type_::LABEL).color(p.bg))
+        } else {
+            base.hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .child(text(label).font(type_::LABEL).color(p.fg))
+        }
+    };
+    row()
+        .key("metadata-conf-filter")
+        .center_y()
+        .gap(space::XXS)
+        .fill(p.muted)
+        .radius(radius::SM)
+        .padding(space::XXS)
+        .child(seg(
+            "metadata-conf-all",
+            t!("metadata.filter.all").to_string(),
+            ConfFilter::All,
+        ))
+        .child(seg(
+            "metadata-conf-high",
+            t!("metadata.filter.high").to_string(),
+            ConfFilter::High,
+        ))
+        .child(seg(
+            "metadata-conf-medplus",
+            t!("metadata.filter.medPlus").to_string(),
+            ConfFilter::MedPlus,
+        ))
+}
 
-    let body: El = if rows.is_empty() {
-        col()
+/// The grid's column header, aligned to the file rows below it.
+fn grid_header(p: &Palette) -> El {
+    let cell = |label: String, grow: f32| {
+        text(label)
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .grow(grow)
+            .min_w(0.0)
+            .truncate()
+    };
+    row()
+        .key("metadata-grid-header")
+        .center_y()
+        .gap(space::SM)
+        .px(space::PANE)
+        .pb(space::XS)
+        .child(el().w(CHECK_W))
+        .child(cell(t!("metadata.col.file").to_string(), GROW_FILE))
+        .child(cell(t!("metadata.col.title").to_string(), GROW_TITLE))
+        .child(cell(t!("metadata.col.artist").to_string(), GROW_ARTIST))
+        .child(cell(t!("metadata.col.album").to_string(), GROW_ALBUM))
+        .child(
+            text(t!("metadata.col.confidence").to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .w(CONF_W),
+        )
+        .child(el().w(CHEV_W))
+}
+
+/// The scrollable, virtualized grid body (or its empty state).
+fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool) -> El {
+    if rows.is_empty() {
+        let msg = if s.metadata_mgr.candidates.is_empty() {
+            t!("metadata.empty")
+        } else {
+            t!("metadata.noMatch")
+        };
+        return col()
             .key("metadata-empty")
             .grow(1.0)
             .min_h(0.0)
             .center()
             .child(
-                text(t!("metadata.empty").to_string())
+                text(msg.to_string())
                     .font(type_::ITEM)
                     .color(p.text_secondary),
+            );
+    }
+    let pal = *p;
+    let count = rows.len();
+    let rows_rc: Rc<[MetaRow]> = rows.into();
+    let key_rows = rows_rc.clone();
+    let build = rows_rc;
+    let list = col()
+        .key("metadata-rows")
+        .role("list")
+        .gap(if compact { space::SM } else { space::NONE })
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_EST_H,
+            // The row key must match the built element's own key (the virtualizer
+            // keys the row by this), so the group header's `meta-group-{i}` and a
+            // file's `meta-file-{audio_key}` are addressable by finders/tests.
+            move |_s: &State, i: usize| match &key_rows[i] {
+                MetaRow::Group { .. } => Cow::Owned(format!("meta-group-{i}")),
+                MetaRow::File { audio_key, .. } => Cow::Owned(format!("meta-file-{audio_key}")),
+            },
+            move |s: &State, i: usize| match &build[i] {
+                MetaRow::Group { label, indices } => {
+                    group_header(&pal, label.clone(), indices.clone(), i)
+                }
+                MetaRow::File { idx, audio_key } => match s.metadata_mgr.candidates.get(*idx) {
+                    Some(c) => file_row(&pal, s, *idx, *audio_key, c, compact),
+                    None => el().key(format!("meta-file-{audio_key}")),
+                },
+            },
+        )
+        .virtual_rows_version(grid_version(s) as usize);
+    scrollbar::attach_managed(
+        col()
+            .key("metadata-scroll")
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(20.0)
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .px(space::PANE)
+            .child(list)
+            .child(el().key("metadata-bottom-pad").h(space::XL)),
+        "metadata-scroll",
+        "metadata-scrollbar",
+        p,
+    )
+}
+
+/// A folder/album group header: the album label, a "N files" count, and a
+/// group-scoped accept-all / clear pair acting only on this group's visible
+/// candidates. `i` is the flat row position (its key).
+fn group_header(p: &Palette, label: String, indices: Rc<[usize]>, i: usize) -> El {
+    let n = indices.len();
+    let accept_idx = indices.clone();
+    let clear_idx = indices;
+    row()
+        .key(format!("meta-group-{i}"))
+        .center_y()
+        .gap(space::SM)
+        .min_w(0.0)
+        .pt(space::MD)
+        .pb(space::XXS)
+        .child(
+            text(label)
+                .font(type_::ITEM_STRONG)
+                .color(p.fg)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(t!("metadata.group.count", count => n).to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .grow(1.0),
+        )
+        .child(dialog::button(
+            &format!("meta-accept-{i}"),
+            t!("metadata.acceptAll").to_string(),
+            false,
+            true,
+            p,
+            move |s: &mut State| s.metadata_mgr.set_group_accepted(&accept_idx, true),
+        ))
+        .child(dialog::button(
+            &format!("meta-clear-{i}"),
+            t!("metadata.acceptNone").to_string(),
+            false,
+            true,
+            p,
+            move |s: &mut State| s.metadata_mgr.set_group_accepted(&clear_idx, false),
+        ))
+}
+
+/// One file's row: the select checkbox, file label, the primary field cells (or,
+/// when `compact`, a wrapped stack), a confidence dot, and an expander for the
+/// rarer fields. `ci` is the candidate index (for the toggle handlers),
+/// `audio_key` keys the row.
+fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, compact: bool) -> El {
+    let all_accepted = !c.fields.is_empty() && c.fields.iter().all(|f| f.accepted);
+    let any_accepted = c.fields.iter().any(|f| f.accepted);
+    let has_extra = UiField::EXTRA
+        .iter()
+        .any(|&f| c.fields.iter().any(|g| g.field == f));
+    let expanded = s.metadata_mgr.is_expanded(audio_key);
+
+    let check = row_checkbox(
+        p,
+        ci,
+        audio_key,
+        &c.display_path,
+        all_accepted,
+        any_accepted,
+    );
+    let file_label = text(c.display_path.clone())
+        .font(type_::ITEM)
+        .color(p.fg)
+        .grow(GROW_FILE)
+        .min_w(0.0)
+        .truncate();
+    let dot = conf_dot(p, row_conf(c));
+    let chevron = expander(p, audio_key, has_extra, expanded);
+
+    let primary_cells = UiField::PRIMARY.map(|f| field_cell(p, ci, audio_key, f, c, false));
+    let [c_title, c_artist, c_album] = primary_cells;
+
+    let main: El = if compact {
+        // Stacked: file label, then the primary cells wrap below it.
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(space::XS)
+            .child(
+                row()
+                    .center_y()
+                    .gap(space::SM)
+                    .child(file_label)
+                    .child(dot)
+                    .child(chevron),
+            )
+            .child(
+                row()
+                    .gap(space::XS)
+                    .flex_wrap()
+                    .child(c_title)
+                    .child(c_artist)
+                    .child(c_album),
             )
     } else {
-        let pal = *p;
-        let count = rows.len();
-        let rows_rc: Rc<[MetaRow]> = rows.into();
-        let key_rows = rows_rc.clone();
-        let build_rows_rc = rows_rc;
-        let list = col()
-            .key("metadata-rows")
-            .role("list")
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
             .gap(space::SM)
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                CARD_EST_H,
-                move |_s: &State, i: usize| match &key_rows[i] {
-                    // Candidate rows key by their stable audio_key (the task's
-                    // contract); group headers key by their flat position.
-                    MetaRow::Group { .. } => Cow::Owned(format!("meta-group-{i}")),
-                    MetaRow::Candidate { audio_key, .. } => {
-                        Cow::Owned(format!("meta-cand-{audio_key}"))
-                    }
-                },
-                move |s: &State, i: usize| match &build_rows_rc[i] {
-                    MetaRow::Group { label, indices } => {
-                        group_header(&pal, label.clone(), indices.clone(), i)
-                    }
-                    MetaRow::Candidate { idx, audio_key } => {
-                        match s.metadata_mgr.candidates.get(*idx) {
-                            Some(c) => candidate_card(&pal, *idx, *audio_key, c),
-                            // Defensive: the snapshot indexes the live candidate
-                            // list; a mismatch yields an inert keyed placeholder.
-                            None => el().key(format!("meta-cand-{audio_key}")),
-                        }
-                    }
-                },
-            )
-            // The row set changes only when the candidate list is rebuilt (on
-            // navigation into the Manager); versioning by its length lets a mere
-            // re-commit (a toggle, a playback tick) skip re-keying every row.
-            .virtual_rows_version(s.metadata_mgr.candidates.len());
-        scrollbar::attach_managed(
-            col()
-                .key("metadata-scroll")
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(20.0)
-                .grow(1.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .px(space::PANE)
-                .child(list)
-                // A bottom gutter so the last card clears the window edge (a fixed
-                // sibling below the virtualized list, as the genre/album lists do).
-                .child(el().key("metadata-bottom-pad").h(space::XXL)),
-            "metadata-scroll",
-            "metadata-scrollbar",
-            p,
-        )
+            .child(file_label)
+            .child(c_title.grow(GROW_TITLE))
+            .child(c_artist.grow(GROW_ARTIST))
+            .child(c_album.grow(GROW_ALBUM))
+            .child(el().w(CONF_W).child(dot))
+            .child(chevron)
     };
 
-    col()
-        .key("metadata")
-        .grow(1.0)
-        .min_h(0.0)
+    let mut rowcol = col()
+        .key(format!("meta-file-{audio_key}"))
+        .gap(space::XXS)
         .min_w(0.0)
-        .child(header)
-        .child(body)
+        .py(space::XS)
+        .child(
+            row()
+                .center_y()
+                .gap(space::SM)
+                .min_w(0.0)
+                .child(check)
+                .child(main),
+        );
+    if expanded {
+        rowcol = rowcol.child(extra_rows(p, ci, audio_key, c));
+    }
+    rowcol
+}
+
+/// The per-row select checkbox: filled+check when every guess is accepted, a
+/// filled dash when mixed, a hollow box when none. Pressing it accepts the whole
+/// row when not already all-accepted, else clears it.
+fn row_checkbox(p: &Palette, ci: usize, audio_key: u64, label: &str, all: bool, any: bool) -> El {
+    let base = el()
+        .key(format!("meta-rowcheck-{audio_key}"))
+        .role("checkbox")
+        .label(label.to_string())
+        .focusable(true)
+        .w(CHECK_W)
+        .h(CHECK_W)
+        .center()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.metadata_mgr.set_candidate_accepted(ci, !all));
+    let box_ = el().w(18.0).h(18.0).radius(radius::XS).center();
+    if all {
+        base.child(
+            box_.fill(p.primary)
+                .child(icon(&icons::CHECK, 14.0).color(p.bg)),
+        )
+    } else if any {
+        base.child(
+            box_.fill(p.primary.alpha(0.5))
+                .child(el().w(10.0).h(2.0).radius(radius::XS).fill(p.bg)),
+        )
+    } else {
+        base.child(box_.border(1.0, p.border).hover(p.fg.alpha(fx::HOVER)))
+    }
+}
+
+/// One grid cell for `field` on candidate `ci`: the guessed value, clickable to
+/// toggle acceptance (accepted = emphasised with a leading `+`; rejected =
+/// greyed). An empty, inert cell when nothing was inferred for that field.
+fn field_cell(
+    p: &Palette,
+    ci: usize,
+    audio_key: u64,
+    field: UiField,
+    c: &Candidate,
+    _extra: bool,
+) -> El {
+    let key = format!("meta-cell-{audio_key}-{}", field_slug(field));
+    match c.fields.iter().find(|g| g.field == field) {
+        None => el()
+            .key(key)
+            .grow(1.0)
+            .min_w(0.0)
+            .px(space::SM)
+            .py(space::XS)
+            .child(
+                text("·".to_string())
+                    .font(type_::CAPTION)
+                    .color(p.text_secondary),
+            ),
+        Some(g) => {
+            let value = g
+                .guessed
+                .clone()
+                .unwrap_or_else(|| t!("metadata.none").to_string());
+            let shown = if g.accepted {
+                format!("+{value}")
+            } else {
+                value
+            };
+            let (fill, fg) = if g.accepted {
+                (p.primary.alpha(0.14), p.fg)
+            } else {
+                (Color::TRANSPARENT, p.text_secondary)
+            };
+            el().key(key)
+                .role("button")
+                .label(format!("{}: {}", field_label(field), shown))
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(space::SM)
+                .py(space::XS)
+                .radius(radius::XS)
+                .fill(fill)
+                .cursor(Cursor::Pointer)
+                .hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .on_press(move |s: &mut State| s.metadata_mgr.toggle_field_kind(ci, field))
+                .child(text(shown).font(type_::ITEM).color(fg).truncate())
+        }
+    }
+}
+
+/// The rarer fields (Album-artist / Year / Track / Disc), shown indented beneath
+/// a file row when its expander is open: one labelled, toggleable line per
+/// inferred extra field.
+fn extra_rows(p: &Palette, ci: usize, audio_key: u64, c: &Candidate) -> El {
+    let mut stack = col()
+        .key(format!("meta-extra-{audio_key}"))
+        .gap(space::XXS)
+        .pl(space::XL)
+        .pb(space::XS);
+    for &field in &UiField::EXTRA {
+        if c.fields.iter().any(|g| g.field == field) {
+            stack = stack.child(
+                row()
+                    .center_y()
+                    .gap(space::SM)
+                    .min_w(0.0)
+                    .child(
+                        text(field_label(field))
+                            .font(type_::CAPTION)
+                            .color(p.text_secondary)
+                            .w(96.0),
+                    )
+                    .child(field_cell(p, ci, audio_key, field, c, true)),
+            );
+        }
+    }
+    stack
+}
+
+/// A confidence dot + label for a file row (its strongest field's confidence).
+fn conf_dot(p: &Palette, c: Conf) -> El {
+    let (label, color, _) = conf_style(p, c);
+    row()
+        .center_y()
+        .gap(space::XS)
+        .child(el().w(8.0).h(8.0).radius(radius::SM).fill(color))
+        .child(text(label).font(type_::CAPTION).color(p.text_secondary))
+}
+
+/// The per-row expander control (reveals the rarer fields). Inert blank space
+/// when a row has no extra fields, so the column still lines up.
+fn expander(p: &Palette, audio_key: u64, has_extra: bool, expanded: bool) -> El {
+    if !has_extra {
+        return el().w(CHEV_W);
+    }
+    let glyph = if expanded { "\u{25BE}" } else { "\u{25B8}" };
+    el().key(format!("meta-expand-{audio_key}"))
+        .role("button")
+        .label(t!("metadata.expand").to_string())
+        .focusable(true)
+        .w(CHEV_W)
+        .h(CHEV_W)
+        .radius(radius::SM)
+        .center()
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .on_press(move |s: &mut State| s.metadata_mgr.toggle_expanded(audio_key))
+        .child(
+            text(glyph.to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        )
+}
+
+/// The modal footer: the result of the last Apply (if any), the write-destination
+/// picker + its hint, and the Apply button.
+fn footer(s: &State, p: &Palette) -> El {
+    let dest = s.metadata_mgr.dest;
+    let applying = s.metadata_mgr.applying;
+    let apply_enabled = s.metadata_mgr.has_pending_edits() && !applying;
+    let apply_label = if applying {
+        t!("metadata.applying").to_string()
+    } else {
+        t!("metadata.apply").to_string()
+    };
+    let mut footer = col()
+        .key("metadata-footer")
+        .gap(space::SM)
+        .px(space::PANE)
+        .pt(space::SM)
+        .pb(space::PANE);
+    if let Some(report) = &s.metadata_mgr.last_report {
+        footer = footer.child(result_panel(p, report));
+    }
+    footer.child(
+        row()
+            .key("metadata-footer-actions")
+            .center_y()
+            .gap(space::MD)
+            .flex_wrap()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(space::XXS)
+                    .child(dest_control(p, dest))
+                    .child(
+                        text(dest_hint(dest))
+                            .font(type_::CAPTION)
+                            .color(p.text_secondary)
+                            .wrap(),
+                    ),
+            )
+            .child(dialog::button(
+                "metadata-apply",
+                apply_label,
+                true,
+                apply_enabled,
+                p,
+                crate::request_metadata_apply,
+            )),
+    )
 }
 
 /// The write-destination picker: a themed segmented control over the three
-/// [`MetaDest`] choices, bound to `s.metadata_mgr.dest`. `Overlay` is the safe,
-/// reversible default; `Embed`/`Both` write the user's files (gated behind a
-/// confirm at Apply time). Each segment is a focusable, labelled button.
+/// [`MetaDest`] choices, bound to `s.metadata_mgr.dest`.
 fn dest_control(p: &Palette, dest: MetaDest) -> El {
     row()
         .key("metadata-dest")
@@ -302,9 +829,7 @@ fn dest_control(p: &Palette, dest: MetaDest) -> El {
         ))
 }
 
-/// One segment of the destination picker: filled with the primary when it is the
-/// current choice, a quiet hoverable button otherwise. Pressing it selects that
-/// destination.
+/// One segment of the destination picker.
 fn dest_option(key: &str, label: String, this: MetaDest, current: MetaDest, p: &Palette) -> El {
     let base = el()
         .key(key.to_string())
@@ -327,8 +852,7 @@ fn dest_option(key: &str, label: String, this: MetaDest, current: MetaDest, p: &
     }
 }
 
-/// The one-line description of the selected destination, making clear which
-/// choices touch the user's files (and that a `.bak` is kept when they do).
+/// The one-line description of the selected destination.
 fn dest_hint(dest: MetaDest) -> String {
     match dest {
         MetaDest::Overlay => t!("metadata.dest.hintOverlay"),
@@ -339,7 +863,7 @@ fn dest_hint(dest: MetaDest) -> String {
 }
 
 /// The outcome of the last applied batch: the applied count over the per-file
-/// failures (if any). Shown in the header once an Apply has run.
+/// failures (if any).
 fn result_panel(p: &Palette, report: &WriteReport) -> El {
     let mut panel = col()
         .key("metadata-result")
@@ -373,9 +897,8 @@ fn result_panel(p: &Palette, report: &WriteReport) -> El {
 }
 
 /// The "write to your files" confirm for a destructive destination
-/// (`Embed`/`Both`): an Apply with one of those destinations opens this instead
-/// of writing, so a file-touching batch always takes an explicit confirm.
-/// `Overlay` is reversible and never reaches here. `None` when it is not open.
+/// (`Embed`/`Both`). `Overlay` is reversible and never reaches here. `None` when
+/// it is not open.
 pub(crate) fn confirm_overlay(s: &State, p: &Palette) -> Option<El> {
     if !s.metadata_mgr.confirm_embed {
         return None;
@@ -412,136 +935,8 @@ pub(crate) fn confirm_overlay(s: &State, p: &Palette) -> Option<El> {
     ))
 }
 
-/// A folder/album group header: the album label and a group-scoped "accept all /
-/// clear" pair acting only on that group's candidates (via
-/// [`MetadataManager::set_group_accepted`]). `i` is the row's flat position (its key).
-fn group_header(p: &Palette, label: String, indices: Rc<[usize]>, i: usize) -> El {
-    let accept_idx = indices.clone();
-    let clear_idx = indices;
-    row()
-        .key(format!("meta-group-{i}"))
-        .center_y()
-        .gap(space::SM)
-        .min_w(0.0)
-        .pt(space::SM)
-        .child(
-            text(label)
-                .font(type_::ITEM_STRONG)
-                .color(p.fg)
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(dialog::button(
-            &format!("meta-accept-{i}"),
-            t!("metadata.acceptAll").to_string(),
-            false,
-            true,
-            p,
-            move |s: &mut State| s.metadata_mgr.set_group_accepted(&accept_idx, true),
-        ))
-        .child(dialog::button(
-            &format!("meta-clear-{i}"),
-            t!("metadata.acceptNone").to_string(),
-            false,
-            true,
-            p,
-            move |s: &mut State| s.metadata_mgr.set_group_accepted(&clear_idx, false),
-        ))
-}
-
-/// One candidate card: the review label (its `display_path`) over a row per
-/// inferred field. `ci` is the candidate's index (for the toggle handlers),
-/// `audio_key` keys the card and its field controls.
-fn candidate_card(p: &Palette, ci: usize, audio_key: u64, c: &Candidate) -> El {
-    let mut card = col()
-        .key(format!("meta-cand-{audio_key}"))
-        .fill(p.card)
-        .radius(radius::MD)
-        .padding(space::MD)
-        .gap(space::SM)
-        .min_w(0.0)
-        .child(
-            text(c.display_path.clone())
-                .font(type_::ITEM_STRONG)
-                .color(p.fg)
-                .truncate(),
-        );
-    for (fi, g) in c.fields.iter().enumerate() {
-        card = card.child(field_row(p, audio_key, ci, fi, g));
-    }
-    card
-}
-
-/// One inferred field's review row: the accept checkbox, the field name over its
-/// `current -> guessed` line, and a confidence chip. The checkbox toggles exactly
-/// this field's acceptance ([`MetadataManager::toggle_field`]).
-fn field_row(p: &Palette, audio_key: u64, ci: usize, fi: usize, g: &FieldGuess) -> El {
-    let name = field_label(g.field);
-    let current = g
-        .current
-        .clone()
-        .unwrap_or_else(|| t!("metadata.none").to_string());
-    let guessed = g
-        .guessed
-        .clone()
-        .unwrap_or_else(|| t!("metadata.none").to_string());
-
-    // The accept checkbox: filled with a check when accepted, a hollow box when not.
-    let mut check = el()
-        .key(format!("meta-check-{audio_key}-{fi}"))
-        .role("checkbox")
-        .label(name.clone())
-        .focusable(true)
-        .w(18.0)
-        .h(18.0)
-        .radius(radius::XS)
-        .center()
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State| s.metadata_mgr.toggle_field(ci, fi));
-    check = if g.accepted {
-        check
-            .fill(p.primary)
-            .child(icon(&icons::CHECK, 14.0).color(p.bg))
-    } else {
-        check
-            .border(1.0, p.border)
-            .hover(p.fg.alpha(fx::HOVER))
-            .press(p.fg.alpha(fx::PRESS))
-    };
-
-    let (chip_label, chip_fill, chip_fg) = conf_style(p, g.confidence);
-    let chip = el()
-        .key(format!("meta-conf-{audio_key}-{fi}"))
-        .px(space::XS)
-        .py(space::XXS)
-        .radius(radius::XS)
-        .fill(chip_fill)
-        .child(text(chip_label).font(type_::CAPTION).color(chip_fg));
-
-    row()
-        .key(format!("meta-fieldrow-{audio_key}-{fi}"))
-        .center_y()
-        .gap(space::SM)
-        .min_w(0.0)
-        .child(check)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(space::XXS)
-                .child(text(name).font(type_::CAPTION).color(p.text_secondary))
-                .child(
-                    text(format!("{current} -> {guessed}"))
-                        .font(type_::ITEM)
-                        .color(p.fg)
-                        .truncate(),
-                ),
-        )
-        .child(chip)
-}
-
-/// A confidence chip's label and colours: High on the primary, Medium on the
-/// accent, Low (and the unexpected `None`) on the muted surface.
+/// A confidence's dot/label colours: High on the primary, Medium on the accent,
+/// Low (and the unexpected `None`) on the muted surface.
 fn conf_style(p: &Palette, c: Conf) -> (String, Color, Color) {
     match c {
         Conf::High => (t!("metadata.confHigh").to_string(), p.primary, p.bg),
@@ -550,7 +945,27 @@ fn conf_style(p: &Palette, c: Conf) -> (String, Color, Color) {
     }
 }
 
-/// The localized label for one editable field.
+/// A candidate row's strongest field confidence (what the row's dot shows).
+fn row_conf(c: &Candidate) -> Conf {
+    c.fields
+        .iter()
+        .map(|f| f.confidence)
+        .max_by_key(|c| conf_rank(*c))
+        .unwrap_or(Conf::None)
+}
+
+/// A total order over confidence for `row_conf` (`Conf` is deliberately not
+/// `Ord`, so the ranking lives here next to its one use).
+fn conf_rank(c: Conf) -> u8 {
+    match c {
+        Conf::None => 0,
+        Conf::Low => 1,
+        Conf::Med => 2,
+        Conf::High => 3,
+    }
+}
+
+/// The localized label for one field.
 fn field_label(f: UiField) -> String {
     match f {
         UiField::Title => t!("metadata.field.title"),
@@ -562,6 +977,19 @@ fn field_label(f: UiField) -> String {
         UiField::Disc => t!("metadata.field.disc"),
     }
     .to_string()
+}
+
+/// A stable ASCII slug for a field, used in element keys (never shown).
+fn field_slug(f: UiField) -> &'static str {
+    match f {
+        UiField::Title => "title",
+        UiField::Artist => "artist",
+        UiField::Album => "album",
+        UiField::AlbumArtist => "albumartist",
+        UiField::Year => "year",
+        UiField::Track => "track",
+        UiField::Disc => "disc",
+    }
 }
 
 #[cfg(test)]
@@ -591,13 +1019,20 @@ mod tests {
         }
     }
 
+    /// Open the modal and render it; the overlay returns `None` when closed, so a
+    /// test view opens it first.
     fn test_view(s: &State, cx: &mut Cx<State>) -> El {
         let p = crate::current_palette(s, cx.system_dark());
-        page(s, &p, cx, 2.0)
+        overlay(s, &p, cx, 2.0).expect("the modal is open in tests")
     }
 
-    /// The Apply button's own opacity (1.0 enabled, dimmed when disabled), read off
-    /// the rendered element tree.
+    fn open_with(library: Vec<TrackView>) -> State {
+        let mut s = State::new(PlayerHandle::offline());
+        s.library = library;
+        s.metadata_mgr.show(&s.library);
+        s
+    }
+
     fn apply_opacity(rt: &Runtime<State>) -> Option<f32> {
         rt.elements()
             .iter()
@@ -605,17 +1040,21 @@ mod tests {
             .map(|e| e.opacity)
     }
 
-    /// The review page renders a candidate card per flagged track (keyed by
-    /// `audio_key`), a per-field accept checkbox that is focusable with a
-    /// `checkbox` role, and a folder/album group header. Guards both the render
-    /// contract and the a11y requirement (every control labelled + roled).
+    fn env() -> Env {
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        }
+    }
+
+    /// The grid renders a file row per candidate (keyed by `audio_key`), a
+    /// focusable+roled row checkbox and clickable field cell (a11y), and an
+    /// album group header with its accept-all affordance.
     #[test]
-    fn metadata_page_renders_candidates_with_accept_toggles() {
+    fn metadata_grid_renders_rows_with_toggles() {
         let _locale = crate::config::use_test_locale("en");
         let shift_title = 2 * field_bits::TITLE.trailing_zeros();
-
-        let mut s = State::new(PlayerHandle::offline());
-        s.library = vec![
+        let s = open_with(vec![
             inferred_track(
                 1,
                 "Guessed One",
@@ -630,135 +1069,137 @@ mod tests {
                 field_bits::TITLE,
                 1 << shift_title,
             ),
-        ];
-        s.metadata_mgr.rebuild(&s.library);
-        s.route = crate::Route::Metadata;
-
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        ]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
         rt.frame(0.0);
 
-        // A card per candidate, keyed by its stable audio_key.
         assert!(
-            rt.find("meta-cand-1").is_some(),
-            "the first candidate card renders"
+            rt.find("meta-file-1").is_some(),
+            "the first file row renders"
         );
         assert!(
-            rt.find("meta-cand-2").is_some(),
-            "the second candidate card renders"
+            rt.find("meta-file-2").is_some(),
+            "the second file row renders"
         );
 
-        // The accept checkboxes are focusable controls with a checkbox role.
         let checks: Vec<_> = rt
             .elements()
             .into_iter()
             .filter(|e| {
                 e.key
                     .as_deref()
-                    .is_some_and(|k| k.starts_with("meta-check-"))
+                    .is_some_and(|k| k.starts_with("meta-rowcheck-"))
             })
             .collect();
-        assert!(!checks.is_empty(), "per-field accept checkboxes render");
+        assert!(!checks.is_empty(), "row checkboxes render");
         assert!(
             checks.iter().all(|e| e.focusable && e.role == "checkbox"),
-            "each checkbox is keyboard-focusable with a checkbox role"
+            "each row checkbox is focusable with a checkbox role"
         );
 
-        // Both tracks share one album, so one group header (with its accept-all
-        // affordance) renders.
+        let cells: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("meta-cell-"))
+            })
+            .collect();
+        assert!(
+            cells.iter().any(|e| e.focusable && e.role == "button"),
+            "an inferred field cell is a focusable button"
+        );
+
         assert!(
             rt.find("meta-group-0").is_some(),
             "the album group header renders"
         );
         assert!(
             rt.find("meta-accept-0").is_some(),
-            "the group's accept-all control renders"
+            "the group's accept-all renders"
+        );
+        assert!(
+            rt.find("metadata-search").is_some(),
+            "the search field renders"
+        );
+        assert!(
+            rt.find("metadata-bulk-high").is_some(),
+            "the bulk Accept-High renders"
         );
     }
 
-    /// Apply is disabled (dimmed) while nothing is accepted and enabled once a
-    /// guess is accepted, so the write can only run when there is something to write.
+    /// Apply is disabled with nothing accepted and enabled once a guess is taken.
     #[test]
-    fn apply_button_enables_only_when_a_guess_is_accepted() {
+    fn apply_enables_only_when_a_guess_is_accepted() {
         let _locale = crate::config::use_test_locale("en");
         let shift_title = 2 * field_bits::TITLE.trailing_zeros();
-        let env = || Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-
-        // A single Low-confidence guess starts rejected, so Apply is disabled.
-        let mut s = State::new(PlayerHandle::offline());
-        s.library = vec![inferred_track(
+        let s = open_with(vec![inferred_track(
             1,
             "Guess",
             "Album X",
             field_bits::TITLE,
             1 << shift_title,
-        )];
-        s.metadata_mgr.rebuild(&s.library);
-        s.route = crate::Route::Metadata;
-        assert!(
-            !s.metadata_mgr.has_pending_edits(),
-            "a Low-confidence guess starts rejected"
-        );
-        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env());
+        )]);
+        // A Low-confidence guess starts rejected.
+        assert!(!s.metadata_mgr.has_pending_edits());
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
         rt.frame(0.0);
-        let disabled = apply_opacity(&rt).expect("the Apply button renders");
         assert!(
-            disabled < 0.9,
-            "Apply is dimmed/disabled with nothing accepted, got {disabled}"
+            apply_opacity(&rt).expect("Apply renders") < 0.9,
+            "Apply dimmed with nothing accepted"
         );
 
-        // Accept the guess: Apply enables.
-        let mut s2 = State::new(PlayerHandle::offline());
-        s2.library = vec![inferred_track(
+        let mut s2 = open_with(vec![inferred_track(
             1,
             "Guess",
             "Album X",
             field_bits::TITLE,
             1 << shift_title,
-        )];
-        s2.metadata_mgr.rebuild(&s2.library);
+        )]);
         s2.metadata_mgr.accept_all();
-        s2.route = crate::Route::Metadata;
-        assert!(s2.metadata_mgr.has_pending_edits());
-        let mut rt2 = Runtime::new(s2, test_view, (1100.0, 720.0), env());
+        let mut rt2 = Runtime::new(s2, test_view, (1200.0, 800.0), env());
         rt2.frame(0.0);
-        let enabled = apply_opacity(&rt2).expect("the Apply button renders");
         assert!(
-            enabled > 0.9,
-            "Apply is enabled once a guess is accepted, got {enabled}"
+            apply_opacity(&rt2).expect("Apply renders") > 0.9,
+            "Apply enabled once accepted"
         );
     }
 
-    /// With no flagged tracks the page shows its empty state, not a list.
+    /// With no candidates the body shows its empty state.
     #[test]
-    fn metadata_page_shows_the_empty_state_when_nothing_needs_review() {
+    fn empty_state_when_nothing_needs_review() {
         let _locale = crate::config::use_test_locale("en");
-        let mut s = State::new(PlayerHandle::offline());
-        // A fully-tagged track is never a candidate.
-        s.library = vec![inferred_track(1, "Tagged", "Album", 0, 0)];
-        s.metadata_mgr.rebuild(&s.library);
-        s.route = crate::Route::Metadata;
-
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        let s = open_with(vec![inferred_track(1, "Tagged", "Album", 0, 0)]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
         rt.frame(0.0);
-
         assert!(
             rt.find("metadata-empty").is_some(),
-            "the empty state renders when there are no candidates"
+            "the empty state renders"
         );
         assert!(
-            rt.find("meta-cand-1").is_none(),
-            "a fully-tagged track produces no candidate card"
+            rt.find("meta-file-1").is_none(),
+            "a fully-tagged track produces no row"
+        );
+    }
+
+    /// The confidence filter hides the Low-confidence row (High filter shows only
+    /// the High candidate).
+    #[test]
+    fn confidence_filter_hides_low_rows() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "High One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Low Two", "Album X", field_bits::TITLE, 1 << shift),
+        ]);
+        s.metadata_mgr.conf_filter = crate::metadata_manager::ConfFilter::High;
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(rt.find("meta-file-1").is_some(), "the High row stays");
+        assert!(
+            rt.find("meta-file-2").is_none(),
+            "the Low row is filtered out"
         );
     }
 }

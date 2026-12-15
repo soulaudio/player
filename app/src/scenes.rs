@@ -492,10 +492,10 @@ pub(crate) fn scene_genres(s: &mut State) {
     s.route = Route::Genres;
 }
 /// The Metadata Manager review page ("Fix Tags") over a small library with a
-/// couple of path-inferred fields, so `--snap` and the a11y sweep cover its
-/// candidate cards, per-field accept checkboxes, and the folder/album group
-/// header. Seeds the library directly and rebuilds the session (the scene
-/// bypasses `navigate_to`'s rebuild hook).
+/// couple of path-inferred fields, so `--snap` and the a11y sweep cover the
+/// "Fix Tags" modal: its preview grid, row checkboxes, field cells, and the
+/// folder/album group header. Seeds the library directly and opens the modal
+/// (`show` rebuilds the session).
 pub(crate) fn scene_metadata(s: &mut State) {
     let shift_title = 2 * soul_player_host::field_bits::TITLE.trailing_zeros();
     let shift_artist = 2 * soul_player_host::field_bits::ARTIST.trailing_zeros();
@@ -519,8 +519,7 @@ pub(crate) fn scene_metadata(s: &mut State) {
             ..Default::default()
         },
     ];
-    s.metadata_mgr.rebuild(&s.library);
-    s.route = Route::Metadata;
+    s.metadata_mgr.show(&s.library);
 }
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers

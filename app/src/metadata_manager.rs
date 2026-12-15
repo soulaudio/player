@@ -22,6 +22,7 @@
 // has a caller yet").
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use soul_player_host::{MetaDest, MetaField, TrackEdit, TrackView, WriteReport, field_bits};
@@ -60,6 +61,19 @@ impl Conf {
     }
 }
 
+/// The confidence floor the review grid is filtered to. `All` shows every
+/// candidate; `High` only those with at least one High-confidence guess;
+/// `MedPlus` those with at least one Medium-or-High guess. A candidate with no
+/// field guesses at all (a blank artist/album with nothing inferred) passes only
+/// `All`, since it carries no confident guess to clear either filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ConfFilter {
+    #[default]
+    All,
+    High,
+    MedPlus,
+}
+
 /// A UI-local mirror of the host's [`MetaField`] (the editable Tier-1 fields),
 /// kept distinct from the host wire type so a review session's shape never
 /// silently drifts with the host contract. One variant per [`field_bits`] bit,
@@ -82,6 +96,20 @@ impl UiField {
         UiField::Title,
         UiField::Artist,
         UiField::Album,
+        UiField::AlbumArtist,
+        UiField::Year,
+        UiField::Track,
+        UiField::Disc,
+    ];
+
+    /// The fields shown as their own grid columns (the ones users most often
+    /// need): File is not a field, so the columns are these three plus the
+    /// Confidence column.
+    pub(crate) const PRIMARY: [UiField; 3] = [UiField::Title, UiField::Artist, UiField::Album];
+
+    /// The rarer fields shown behind a candidate's per-row expander rather than
+    /// as always-on columns.
+    pub(crate) const EXTRA: [UiField; 4] = [
         UiField::AlbumArtist,
         UiField::Year,
         UiField::Track,
@@ -230,6 +258,20 @@ pub(crate) struct MetadataManager {
     /// The transient outcome of the last Apply, surfaced as a toast (see
     /// [`ApplyNotice`]); `None` once dismissed or before the first Apply.
     pub(crate) apply_notice: Option<ApplyNotice>,
+    /// Whether the "Fix Tags" modal workspace is open. The Manager is a modal
+    /// task (opened from the Library banner), not a sidebar route, so its
+    /// visibility is slice state the root `view()` reads to mount the overlay.
+    /// The live search text is a `rune::TextEdit` on [`State`](crate::State)
+    /// (not `Clone`/`PartialEq`, so it cannot live in this slice); the grid's
+    /// filter logic takes it as a query parameter (see
+    /// [`visible_indices`](Self::visible_indices)).
+    pub(crate) open: bool,
+    /// The confidence floor the grid is filtered to (see [`ConfFilter`]).
+    pub(crate) conf_filter: ConfFilter,
+    /// The `audio_key`s whose per-row expander (the rarer Album-artist / Year /
+    /// Track / Disc field rows) is open. Keyed by the stable `audio_key` so an
+    /// expansion survives a rebuild that reorders candidates.
+    pub(crate) expanded: HashSet<u64>,
 }
 
 impl Default for MetadataManager {
@@ -243,6 +285,9 @@ impl Default for MetadataManager {
             applying: false,
             confirm_embed: false,
             apply_notice: None,
+            open: false,
+            conf_filter: ConfFilter::All,
+            expanded: HashSet::new(),
         }
     }
 }
@@ -373,6 +418,137 @@ impl MetadataManager {
             }
         }
         self.dirty = true;
+    }
+
+    /// Open the "Fix Tags" modal: reset the confidence filter + expansions to a
+    /// clean slate, rebuild the candidate list from the live library, and mark
+    /// it visible. Resetting each open keeps a stale filter from a prior session
+    /// from silently hiding rows this time. (The search `TextEdit` lives on
+    /// `State`; the `open_metadata_manager` reducer clears it alongside this.)
+    pub(crate) fn show(&mut self, library: &[TrackView]) {
+        self.conf_filter = ConfFilter::All;
+        self.expanded.clear();
+        self.rebuild(library);
+        self.open = true;
+    }
+
+    /// Close the modal. Leaves the review decisions intact (a reopen rebuilds),
+    /// so closing is never destructive.
+    pub(crate) fn hide(&mut self) {
+        self.open = false;
+    }
+
+    /// Whether `cand` clears the active [`conf_filter`](Self::conf_filter): it
+    /// has at least one guess at or above the filtered floor. A candidate with
+    /// no guesses clears only `All`.
+    fn passes_conf(&self, cand: &Candidate) -> bool {
+        match self.conf_filter {
+            ConfFilter::All => true,
+            ConfFilter::High => cand.fields.iter().any(|f| f.confidence == Conf::High),
+            ConfFilter::MedPlus => cand
+                .fields
+                .iter()
+                .any(|f| matches!(f.confidence, Conf::Med | Conf::High)),
+        }
+    }
+
+    /// Whether `cand` matches the lowercased search term `q` (`q` is assumed
+    /// already trimmed + lowercased): its display label or any guessed/current
+    /// field value contains it.
+    fn matches_search(cand: &Candidate, q: &str) -> bool {
+        if cand.display_path.to_lowercase().contains(q) {
+            return true;
+        }
+        cand.fields.iter().any(|f| {
+            f.guessed
+                .as_deref()
+                .is_some_and(|v| v.to_lowercase().contains(q))
+                || f.current
+                    .as_deref()
+                    .is_some_and(|v| v.to_lowercase().contains(q))
+        })
+    }
+
+    /// The indices (into [`candidates`](Self::candidates)) of the candidates the
+    /// grid currently shows: those passing both the `query` search term and the
+    /// confidence filter, in candidate order. The grid renders these, the group
+    /// spans are computed over these, and the toolbar's bulk actions scope to
+    /// these, so "Select all" never silently touches a filtered-out row. `query`
+    /// is the raw search text (from the `State` `TextEdit`); it is trimmed +
+    /// lowercased here, so an empty/whitespace query filters nothing.
+    pub(crate) fn visible_indices(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| self.passes_conf(c) && (q.is_empty() || Self::matches_search(c, &q)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Accept only the High-confidence guesses among the candidates at
+    /// `cand_indices` (leaving Medium/Low guesses as they are). The toolbar's
+    /// "Accept all High-confidence" over the filtered set: a one-press way to
+    /// take every guess the importer was sure about without rubber-stamping the
+    /// shakier ones.
+    pub(crate) fn accept_high_confidence(&mut self, cand_indices: &[usize]) {
+        for &ci in cand_indices {
+            if let Some(cand) = self.candidates.get_mut(ci) {
+                for guess in &mut cand.fields {
+                    if guess.confidence == Conf::High {
+                        guess.accepted = true;
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Set every guess on one candidate to `accepted` (the per-row checkbox). A
+    /// no-op for an out-of-range index.
+    pub(crate) fn set_candidate_accepted(&mut self, cand_idx: usize, accepted: bool) {
+        if let Some(cand) = self.candidates.get_mut(cand_idx) {
+            for guess in &mut cand.fields {
+                guess.accepted = accepted;
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Toggle the acceptance of the guess for `field` on candidate `cand_idx`
+    /// (the grid cell click). No-op if the candidate has no guess for that field
+    /// (an empty cell is not clickable) or the index is out of range.
+    pub(crate) fn toggle_field_kind(&mut self, cand_idx: usize, field: UiField) {
+        if let Some(guess) = self
+            .candidates
+            .get_mut(cand_idx)
+            .and_then(|c| c.fields.iter_mut().find(|f| f.field == field))
+        {
+            guess.accepted = !guess.accepted;
+            self.dirty = true;
+        }
+    }
+
+    /// The guess for `field` on candidate `cand_idx`, if that field was
+    /// inferred (so a grid cell can render `+value`/accepted state). `None` =
+    /// no guess for that field = an empty, inert cell.
+    pub(crate) fn guess_for(&self, cand_idx: usize, field: UiField) -> Option<&FieldGuess> {
+        self.candidates
+            .get(cand_idx)
+            .and_then(|c| c.fields.iter().find(|f| f.field == field))
+    }
+
+    /// Toggle whether candidate `audio_key`'s per-row expander (its rarer
+    /// fields) is open.
+    pub(crate) fn toggle_expanded(&mut self, audio_key: u64) {
+        if !self.expanded.remove(&audio_key) {
+            self.expanded.insert(audio_key);
+        }
+    }
+
+    /// Whether candidate `audio_key`'s per-row expander is open.
+    pub(crate) fn is_expanded(&self, audio_key: u64) -> bool {
+        self.expanded.contains(&audio_key)
     }
 
     /// Whether any guess on any candidate is accepted, i.e. whether
@@ -729,5 +905,146 @@ mod tests {
         );
         assert_eq!(edit.fields[0].0, MetaField::Title);
         assert_eq!(edit.fields[0].1.as_deref(), Some("Guessed"));
+    }
+
+    /// A helper library: three candidates, each with one inferred field at a
+    /// distinct confidence (High / Med / Low) and a distinct guessed value, so a
+    /// filter/search test can target them individually.
+    fn graded_library() -> [TrackView; 3] {
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mk = |key: u64, title: &str, conf: u16| TrackView {
+            audio_key: key,
+            title: Some(title.into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::TITLE,
+            confidence: conf << shift,
+            ..Default::default()
+        };
+        [
+            mk(1, "Alpha", 3),   // High
+            mk(2, "Bravo", 2),   // Med
+            mk(3, "Charlie", 1), // Low
+        ]
+    }
+
+    /// The confidence filter narrows `visible_indices`: `All` shows all, `High`
+    /// only the High candidate, `MedPlus` the High + Med ones.
+    #[test]
+    fn visible_indices_honours_the_confidence_filter() {
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&graded_library());
+
+        mgr.conf_filter = ConfFilter::All;
+        assert_eq!(mgr.visible_indices(""), vec![0, 1, 2]);
+
+        mgr.conf_filter = ConfFilter::High;
+        assert_eq!(
+            mgr.visible_indices(""),
+            vec![0],
+            "only the High-confidence candidate clears the High filter"
+        );
+
+        mgr.conf_filter = ConfFilter::MedPlus;
+        assert_eq!(
+            mgr.visible_indices(""),
+            vec![0, 1],
+            "High and Med clear MedPlus; Low is hidden"
+        );
+    }
+
+    /// Search matches case-insensitively against a guessed field value and
+    /// stacks with the confidence filter.
+    #[test]
+    fn visible_indices_honours_search_and_stacks_with_filter() {
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&graded_library());
+
+        // "bravo" matches candidate 2's guessed title (case-insensitively).
+        assert_eq!(mgr.visible_indices("Bravo"), vec![1]);
+
+        // Search + a filter that excludes the matched row yields nothing.
+        mgr.conf_filter = ConfFilter::High;
+        assert!(
+            mgr.visible_indices("bravo").is_empty(),
+            "the Med candidate is filtered out even though it matches the search"
+        );
+
+        // Filtering never mutated acceptance.
+        assert!(!mgr.dirty, "filtering is non-destructive");
+    }
+
+    /// `accept_high_confidence` accepts only the High guesses within the given
+    /// scope, leaving Med/Low rejected.
+    #[test]
+    fn accept_high_confidence_accepts_only_high_guesses() {
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&graded_library());
+        // Clear the pre-accepted High guess so the effect is unambiguous.
+        mgr.accept_none();
+
+        mgr.accept_high_confidence(&[0, 1, 2]);
+        assert!(mgr.candidates[0].fields[0].accepted, "High is accepted");
+        assert!(!mgr.candidates[1].fields[0].accepted, "Med stays rejected");
+        assert!(!mgr.candidates[2].fields[0].accepted, "Low stays rejected");
+    }
+
+    /// `toggle_field_kind` flips the guess addressed by its `UiField`, and
+    /// `set_candidate_accepted` sets the whole row.
+    #[test]
+    fn toggle_field_kind_and_set_candidate_accepted() {
+        let track = TrackView {
+            audio_key: 9,
+            title: Some("T".into()),
+            artist: Some(Arc::from("A")),
+            album: Some(Arc::from("Al")),
+            inferred: field_bits::TITLE | field_bits::ARTIST,
+            confidence: 0, // both start rejected
+            ..Default::default()
+        };
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(std::slice::from_ref(&track));
+
+        mgr.toggle_field_kind(0, UiField::Artist);
+        assert_eq!(
+            mgr.guess_for(0, UiField::Artist).map(|g| g.accepted),
+            Some(true)
+        );
+        assert_eq!(
+            mgr.guess_for(0, UiField::Title).map(|g| g.accepted),
+            Some(false),
+            "only the addressed field flipped"
+        );
+        // An empty cell (no guess for that field) is inert.
+        mgr.toggle_field_kind(0, UiField::Album);
+        assert!(mgr.guess_for(0, UiField::Album).is_none());
+
+        mgr.set_candidate_accepted(0, true);
+        assert!(mgr.candidates[0].fields.iter().all(|f| f.accepted));
+        mgr.set_candidate_accepted(0, false);
+        assert!(mgr.candidates[0].fields.iter().all(|f| !f.accepted));
+    }
+
+    /// `toggle_expanded` is a keyed on/off, and `show`/`hide` drive the modal
+    /// flag while resetting the filters on open.
+    #[test]
+    fn expand_toggle_and_modal_show_hide() {
+        let mut mgr = MetadataManager::default();
+        assert!(!mgr.is_expanded(5));
+        mgr.toggle_expanded(5);
+        assert!(mgr.is_expanded(5));
+        mgr.toggle_expanded(5);
+        assert!(!mgr.is_expanded(5));
+
+        mgr.conf_filter = ConfFilter::High;
+        mgr.expanded.insert(9);
+        mgr.show(&graded_library());
+        assert!(mgr.open, "show opens the modal");
+        assert_eq!(mgr.conf_filter, ConfFilter::All, "show resets the filter");
+        assert!(mgr.expanded.is_empty(), "show collapses stale expansions");
+        assert_eq!(mgr.candidates.len(), 3, "show rebuilt the candidates");
+
+        mgr.hide();
+        assert!(!mgr.open, "hide closes the modal");
     }
 }

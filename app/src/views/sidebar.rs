@@ -73,11 +73,6 @@ pub(crate) const NAV_DEFS: &[NavDef] = &[
         key: "nav-library",
         route: Route::Library,
     },
-    NavDef {
-        id: "metadata",
-        key: "nav-metadata",
-        route: Route::Metadata,
-    },
 ];
 
 /// The localized label for nav item `id` (a dynamic `t!` key isn't allowed, so
@@ -90,7 +85,6 @@ pub(crate) fn nav_label(id: &str) -> String {
         "artists" => t!("nav.artists").to_string(),
         "genres" => t!("nav.genres").to_string(),
         "playlists" => t!("nav.playlists").to_string(),
-        "metadata" => t!("nav.metadata").to_string(),
         _ => t!("nav.tracks").to_string(),
     }
 }
@@ -533,16 +527,8 @@ mod tests {
         );
         assert_eq!(
             ids,
-            vec![
-                "home",
-                "albums",
-                "artists",
-                "playlists",
-                "genres",
-                "tracks",
-                "metadata"
-            ],
-            "full nav order matches the original app, with the -ng Metadata Manager appended last"
+            vec!["home", "albums", "artists", "playlists", "genres", "tracks"],
+            "full nav order matches the original app (the Metadata Manager is a modal, not a nav tab)"
         );
     }
 

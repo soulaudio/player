@@ -165,18 +165,29 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
     let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
     let rows = build_rows(s, &visible);
 
-    // A bounded-height card (fills the padded scrim), so the grid scrolls inside
-    // it rather than the card growing to its content and overflowing the window.
-    // `grow` is unreliable under the scrim's `center()` (the other large modals
-    // size themselves), so the card takes an explicit `h_full` of the padded
-    // backdrop instead.
+    // Size the card to its content up to a cap, so a short review reads as a
+    // compact centered dialogue (not a full-height panel with an empty middle)
+    // while a long one grows and scrolls. The virtualized body needs an explicit
+    // height, so cap the list at a fraction of the window: measure the scrim
+    // (which is `h_full`, so its height is the window's); the first frame has no
+    // measurement, so fall back to a sensible default. The card itself then sizes
+    // to its content (header + toolbar + the bounded body + footer), centered.
+    let avail_h = cx
+        .layout_size("metadata-modal-scrim")
+        .map_or(820.0, |[_, h]| h);
+    let body_cap = (avail_h * 0.62).max(140.0);
+    let body_content = if rows.is_empty() {
+        160.0
+    } else {
+        rows.len() as f32 * ROW_EST_H + space::XL
+    };
+    let body_h = body_content.clamp(120.0, body_cap);
+
     let mut card = col()
         .key("metadata-modal-card")
         .focus_group()
         .w_full()
         .max_w(MODAL_MAX_W)
-        .h_full()
-        .min_h(0.0)
         .min_w(0.0)
         .fill(p.bg)
         .radius(radius::LG)
@@ -186,7 +197,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
     if !compact {
         card = card.child(grid_header(p));
     }
-    card = card.child(body(s, p, rows, compact)).child(footer(s, p));
+    card = card
+        .child(body(s, p, rows, compact, body_h))
+        .child(footer(s, p));
 
     // A dimmed, click/Escape-dismissable backdrop with the card centered and a
     // margin on all four sides (the shared `dialog::scrim` pads only the sides).
@@ -392,8 +405,10 @@ fn grid_header(p: &Palette) -> El {
         .child(el().w(CHEV_W))
 }
 
-/// The scrollable, virtualized grid body (or its empty state).
-fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool) -> El {
+/// The scrollable, virtualized grid body (or its empty state). `body_h` is the
+/// explicit height the caller sized for the list (content-capped), so the card
+/// fits its content rather than always filling the window.
+fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) -> El {
     if rows.is_empty() {
         let msg = if s.metadata_mgr.candidates.is_empty() {
             t!("metadata.empty")
@@ -402,7 +417,7 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool) -> El {
         };
         return col()
             .key("metadata-empty")
-            .grow(1.0)
+            .h(body_h)
             .min_h(0.0)
             .center()
             .child(
@@ -449,7 +464,7 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool) -> El {
                 stick_bottom: false,
             })
             .scroll_edge_fade(20.0)
-            .grow(1.0)
+            .h(body_h)
             .min_h(0.0)
             .min_w(0.0)
             .px(space::PANE)

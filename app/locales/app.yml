@@ -215,6 +215,13 @@ metadata.group.count:
   zh: '%{count} 个文件'
   cs: '%{count} souborů'
   ja: '%{count} 件のファイル'
+metadata.group.fileOne:
+  en: '1 file'
+  de: '1 Datei'
+  es: '1 archivo'
+  zh: '1 个文件'
+  cs: '1 soubor'
+  ja: '1 件のファイル'
 metadata.expand:
   en: 'Show more fields'
   de: 'Weitere Felder'

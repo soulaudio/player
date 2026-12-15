@@ -497,29 +497,97 @@ pub(crate) fn scene_genres(s: &mut State) {
 /// folder/album group header. Seeds the library directly and opens the modal
 /// (`show` rebuilds the session).
 pub(crate) fn scene_metadata(s: &mut State) {
-    let shift_title = 2 * soul_player_host::field_bits::TITLE.trailing_zeros();
-    let shift_artist = 2 * soul_player_host::field_bits::ARTIST.trailing_zeros();
+    use soul_player_host::{TrackView, field_bits as fb};
+    use std::sync::Arc;
+    fn mk(
+        audio_key: u64,
+        title: &str,
+        artist: Option<&str>,
+        album: Option<&str>,
+        inferred: u16,
+        confidence: u16,
+    ) -> TrackView {
+        TrackView {
+            audio_key,
+            title: Some(title.into()),
+            artist: artist.map(Arc::from),
+            album: album.map(Arc::from),
+            inferred,
+            confidence,
+            ..Default::default()
+        }
+    }
+    // Confidence packs `level` (1=Low, 2=Med, 3=High) into the 2-bit slot at
+    // `2 * trailing_zeros(bit)` (see `metadata_manager::Conf`). Take the field
+    // bit itself so the slot can never be mismatched.
+    let cf = |bit: u16, level: u16| level << (2 * bit.trailing_zeros());
     s.library = vec![
-        soul_player_host::TrackView {
-            audio_key: 101,
-            title: Some("Inferred Title".into()),
-            artist: Some(std::sync::Arc::from("An Artist")),
-            album: Some(std::sync::Arc::from("A Folder Album")),
-            inferred: soul_player_host::field_bits::TITLE,
-            confidence: 3 << shift_title,
+        // Album One: title + track inferred, so each row carries the expander.
+        mk(
+            201,
+            "Track One",
+            Some("Artist One"),
+            Some("Album One"),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 3) | cf(fb::TRACK, 3),
+        ),
+        mk(
+            202,
+            "Track Two",
+            Some("Artist One"),
+            Some("Album One"),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 3) | cf(fb::TRACK, 2),
+        ),
+        mk(
+            203,
+            "Track Three",
+            Some("Artist One"),
+            Some("Album One"),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 2) | cf(fb::TRACK, 3),
+        ),
+        // Album Two: title + artist inferred (a compilation-style folder).
+        mk(
+            301,
+            "Track Four",
+            Some("Artist Two"),
+            Some("Album Two"),
+            fb::TITLE | fb::ARTIST,
+            cf(fb::TITLE, 3) | cf(fb::ARTIST, 2),
+        ),
+        mk(
+            302,
+            "Track Five",
+            Some("Artist Three"),
+            Some("Album Two"),
+            fb::TITLE | fb::ARTIST,
+            cf(fb::TITLE, 2) | cf(fb::ARTIST, 1),
+        ),
+        // A richly-inferred row (expanded below) exercising the extra-field rows.
+        TrackView {
+            audio_key: 303,
+            title: Some("Track Six".into()),
+            artist: Some(Arc::from("Artist Four")),
+            album: Some(Arc::from("Album Two")),
+            album_artist: Some(Arc::from("Album Artist Two")),
+            disc_no: 1,
+            original_date: 1987 << 9,
+            inferred: fb::TITLE | fb::ARTIST | fb::YEAR | fb::ALBUM_ARTIST | fb::DISC,
+            confidence: cf(fb::TITLE, 3)
+                | cf(fb::ARTIST, 3)
+                | cf(fb::YEAR, 2)
+                | cf(fb::ALBUM_ARTIST, 2)
+                | cf(fb::DISC, 1),
             ..Default::default()
         },
-        soul_player_host::TrackView {
-            audio_key: 102,
-            title: Some("Another Guess".into()),
-            artist: Some(std::sync::Arc::from("An Artist")),
-            album: Some(std::sync::Arc::from("A Folder Album")),
-            inferred: soul_player_host::field_bits::TITLE | soul_player_host::field_bits::ARTIST,
-            confidence: (1 << shift_title) | (2 << shift_artist),
-            ..Default::default()
-        },
+        // A track with nothing inferred and a blank artist/album (needs manual
+        // attention), so the grid shows a no-guess candidate too.
+        mk(401, "Untitled", None, None, 0, 0),
     ];
     s.metadata_mgr.show(&s.library);
+    // Open one row's expander so the snapshot + a11y sweep cover the extra-field rows.
+    s.metadata_mgr.toggle_expanded(303);
 }
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers

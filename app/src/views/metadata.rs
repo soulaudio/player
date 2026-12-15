@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Cx, El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, Cursor, Cx, El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row, text};
 
 use soul_player_host::{MetaDest, WriteReport};
 
@@ -40,12 +40,17 @@ use crate::views::scrollbar;
 /// The modal card's maximum width: a bounded workspace column (it fills the
 /// padded scrim up to here, then caps), so the grid stays readable on a wide
 /// monitor rather than stretching edge to edge.
-const MODAL_MAX_W: f32 = 1100.0;
+const MODAL_MAX_W: f32 = 1040.0;
+
+/// The modal's content inset (24pt, the Material dialog inset): every band
+/// (header, toolbar, grid header, list, footer) shares it so their left/right
+/// edges line up down the whole card.
+const PAD: f32 = space::XL;
 
 /// A grid row's estimated height, the stride `virtual_rows` windows by until
-/// rows are measured. A file row is one line; an expanded row is taller, and the
-/// list re-measures real heights after first paint.
-const ROW_EST_H: f32 = 40.0;
+/// rows are measured. A comfortable data-row height; an expanded row is taller,
+/// and the list re-measures real heights after first paint.
+const ROW_EST_H: f32 = 48.0;
 
 // Grid column sizing, shared by the header and every file row so the columns
 // line up. The three text columns grow (sharing the flexible width); the
@@ -225,9 +230,9 @@ fn header_bar(s: &State, p: &Palette) -> El {
         .key("metadata-header")
         .center_y()
         .gap(space::SM)
-        .px(space::PANE)
-        .pt(space::PANE)
-        .pb(space::SM)
+        .px(PAD)
+        .pt(PAD)
+        .pb(space::LG)
         .child(
             col()
                 .grow(1.0)
@@ -267,9 +272,9 @@ fn toolbar(s: &State, p: &Palette) -> El {
     row()
         .key("metadata-toolbar")
         .center_y()
-        .gap(space::SM)
-        .px(space::PANE)
-        .pb(space::SM)
+        .gap(space::LG)
+        .px(PAD)
+        .pb(space::LG)
         .flex_wrap()
         .child(
             library::search_box(
@@ -282,6 +287,9 @@ fn toolbar(s: &State, p: &Palette) -> El {
             .grow(1.0)
             .max_w(library::SEARCH_MAX_W),
         )
+        // A flexible spacer so the filter + bulk actions group sits at the right
+        // edge, with the search anchored left (the standard toolbar split).
+        .child(el().key("metadata-toolbar-spacer").grow(1.0).min_w(0.0))
         .child(conf_filter_control(s, p))
         .child(
             row()
@@ -289,8 +297,9 @@ fn toolbar(s: &State, p: &Palette) -> El {
                 .center_y()
                 .gap(space::SM)
                 .flex_wrap()
-                .child(dialog::button(
+                .child(action_btn(
                     "metadata-bulk-selectall",
+                    Some(&icons::CHECK),
                     t!("metadata.bulk.selectAll").to_string(),
                     false,
                     true,
@@ -300,8 +309,9 @@ fn toolbar(s: &State, p: &Palette) -> El {
                         s.metadata_mgr.set_group_accepted(&v, true);
                     },
                 ))
-                .child(dialog::button(
+                .child(action_btn(
                     "metadata-bulk-high",
+                    Some(&icons::STAR),
                     t!("metadata.bulk.acceptHigh").to_string(),
                     false,
                     true,
@@ -311,8 +321,9 @@ fn toolbar(s: &State, p: &Palette) -> El {
                         s.metadata_mgr.accept_high_confidence(&v);
                     },
                 ))
-                .child(dialog::button(
+                .child(action_btn(
                     "metadata-bulk-clear",
+                    Some(&icons::X),
                     t!("metadata.bulk.clear").to_string(),
                     false,
                     true,
@@ -323,6 +334,56 @@ fn toolbar(s: &State, p: &Palette) -> El {
                     },
                 )),
         )
+}
+
+/// A toolbar/footer action button: an optional leading icon (16pt, 8pt from the
+/// label) over the shared dialog-button styling (primary = filled accent, else a
+/// muted ghost; a disabled button is dimmed and inert). Used for the bulk actions
+/// and Apply, where a glyph aids recognition of a frequently-used control.
+fn action_btn(
+    key: &str,
+    glyph: Option<&'static Icon>,
+    label: String,
+    primary: bool,
+    enabled: bool,
+    p: &Palette,
+    on: impl Fn(&mut State) + 'static,
+) -> El {
+    let (fill, fg) = if primary {
+        (p.primary, p.bg)
+    } else {
+        (p.muted, p.fg)
+    };
+    let mut inner = row().center_y().gap(space::SM);
+    if let Some(g) = glyph {
+        inner = inner.child(icon(g, 16.0).color(fg));
+    }
+    inner = inner.child(text(label.clone()).font(type_::LABEL).color(fg));
+    let base = el()
+        .key(key.to_string())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .px(space::LG)
+        .py(space::SM)
+        .radius(radius::SM)
+        .fill(fill)
+        .child(inner);
+    if !enabled {
+        return base.opacity(fx::DISABLED);
+    }
+    base.cursor(Cursor::Pointer)
+        .hover(if primary {
+            p.bg.alpha(fx::HOVER_FILL)
+        } else {
+            p.fg.alpha(fx::HOVER)
+        })
+        .press(if primary {
+            p.bg.alpha(fx::PRESS_FILL)
+        } else {
+            p.fg.alpha(fx::PRESS)
+        })
+        .on_press(on)
 }
 
 /// The confidence filter: a themed segmented control over the three
@@ -379,7 +440,7 @@ fn conf_filter_control(s: &State, p: &Palette) -> El {
 fn grid_header(p: &Palette) -> El {
     let cell = |label: String, grow: f32| {
         text(label)
-            .font(type_::CAPTION)
+            .font(type_::TITLE)
             .color(p.text_secondary)
             .grow(grow)
             .min_w(0.0)
@@ -388,9 +449,10 @@ fn grid_header(p: &Palette) -> El {
     row()
         .key("metadata-grid-header")
         .center_y()
-        .gap(space::SM)
-        .px(space::PANE)
-        .pb(space::XS)
+        .gap(space::MD)
+        .px(PAD)
+        .pb(space::SM)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(el().w(CHECK_W))
         .child(cell(t!("metadata.col.file").to_string(), GROW_FILE))
         .child(cell(t!("metadata.col.title").to_string(), GROW_TITLE))
@@ -398,7 +460,7 @@ fn grid_header(p: &Palette) -> El {
         .child(cell(t!("metadata.col.album").to_string(), GROW_ALBUM))
         .child(
             text(t!("metadata.col.confidence").to_string())
-                .font(type_::CAPTION)
+                .font(type_::TITLE)
                 .color(p.text_secondary)
                 .w(CONF_W),
         )
@@ -467,9 +529,9 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) 
             .h(body_h)
             .min_h(0.0)
             .min_w(0.0)
-            .px(space::PANE)
+            .px(PAD)
             .child(list)
-            .child(el().key("metadata-bottom-pad").h(space::XL)),
+            .child(el().key("metadata-bottom-pad").h(space::MD)),
         "metadata-scroll",
         "metadata-scrollbar",
         p,
@@ -498,10 +560,14 @@ fn group_header(p: &Palette, label: String, indices: Rc<[usize]>, i: usize) -> E
                 .truncate(),
         )
         .child(
-            text(t!("metadata.group.count", count => n).to_string())
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
-                .grow(1.0),
+            text(if n == 1 {
+                t!("metadata.group.fileOne").to_string()
+            } else {
+                t!("metadata.group.count", count => n).to_string()
+            })
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .grow(1.0),
         )
         .child(dialog::button(
             &format!("meta-accept-{i}"),
@@ -547,7 +613,13 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
         .grow(GROW_FILE)
         .min_w(0.0)
         .truncate();
-    let dot = conf_dot(p, row_conf(c));
+    // A no-guess candidate (a blank artist/album with nothing inferred) carries
+    // no confidence, so it shows no dot rather than a misleading "Low".
+    let dot = if c.fields.is_empty() {
+        el().w(CONF_W)
+    } else {
+        el().w(CONF_W).child(conf_dot(p, row_conf(c)))
+    };
     let chevron = expander(p, audio_key, has_extra, expanded);
 
     let primary_cells = UiField::PRIMARY.map(|f| field_cell(p, ci, audio_key, f, c, false));
@@ -558,7 +630,7 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
         col()
             .grow(1.0)
             .min_w(0.0)
-            .gap(space::XS)
+            .gap(space::SM)
             .child(
                 row()
                     .center_y()
@@ -569,35 +641,38 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
             )
             .child(
                 row()
-                    .gap(space::XS)
+                    .gap(space::SM)
                     .flex_wrap()
                     .child(c_title)
                     .child(c_artist)
                     .child(c_album),
             )
     } else {
+        // Column gaps match the grid header's `MD`, so the cells line up under
+        // their headers.
         row()
             .grow(1.0)
             .min_w(0.0)
             .center_y()
-            .gap(space::SM)
+            .gap(space::MD)
             .child(file_label)
             .child(c_title.grow(GROW_TITLE))
             .child(c_artist.grow(GROW_ARTIST))
             .child(c_album.grow(GROW_ALBUM))
-            .child(el().w(CONF_W).child(dot))
+            .child(dot)
             .child(chevron)
     };
 
     let mut rowcol = col()
         .key(format!("meta-file-{audio_key}"))
-        .gap(space::XXS)
+        .gap(space::XS)
         .min_w(0.0)
-        .py(space::XS)
+        .py(space::SM)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .child(
             row()
                 .center_y()
-                .gap(space::SM)
+                .gap(space::MD)
                 .min_w(0.0)
                 .child(check)
                 .child(main),
@@ -651,17 +726,10 @@ fn field_cell(
 ) -> El {
     let key = format!("meta-cell-{audio_key}-{}", field_slug(field));
     match c.fields.iter().find(|g| g.field == field) {
-        None => el()
-            .key(key)
-            .grow(1.0)
-            .min_w(0.0)
-            .px(space::SM)
-            .py(space::XS)
-            .child(
-                text("·".to_string())
-                    .font(type_::CAPTION)
-                    .color(p.text_secondary),
-            ),
+        // No guess for this field: an empty, inert cell that still holds its
+        // column width (so the other columns stay aligned) but shows nothing,
+        // rather than a "·" placeholder that reads as noise across a sparse grid.
+        None => el().key(key).grow(1.0).min_w(0.0),
         Some(g) => {
             let value = g
                 .guessed
@@ -741,7 +809,11 @@ fn expander(p: &Palette, audio_key: u64, has_extra: bool, expanded: bool) -> El 
     if !has_extra {
         return el().w(CHEV_W);
     }
-    let glyph = if expanded { "\u{25BE}" } else { "\u{25B8}" };
+    let glyph = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
     el().key(format!("meta-expand-{audio_key}"))
         .role("button")
         .label(t!("metadata.expand").to_string())
@@ -754,11 +826,7 @@ fn expander(p: &Palette, audio_key: u64, has_extra: bool, expanded: bool) -> El 
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
         .on_press(move |s: &mut State| s.metadata_mgr.toggle_expanded(audio_key))
-        .child(
-            text(glyph.to_string())
-                .font(type_::CAPTION)
-                .color(p.text_secondary),
-        )
+        .child(icon(glyph, 16.0).color(p.text_secondary))
 }
 
 /// The modal footer: the result of the last Apply (if any), the write-destination
@@ -774,10 +842,11 @@ fn footer(s: &State, p: &Palette) -> El {
     };
     let mut footer = col()
         .key("metadata-footer")
-        .gap(space::SM)
-        .px(space::PANE)
-        .pt(space::SM)
-        .pb(space::PANE);
+        .gap(space::MD)
+        .px(PAD)
+        .pt(space::XL)
+        .pb(PAD)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border);
     if let Some(report) = &s.metadata_mgr.last_report {
         footer = footer.child(result_panel(p, report));
     }
@@ -785,13 +854,13 @@ fn footer(s: &State, p: &Palette) -> El {
         row()
             .key("metadata-footer-actions")
             .center_y()
-            .gap(space::MD)
+            .gap(space::LG)
             .flex_wrap()
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(space::XXS)
+                    .gap(space::XS)
                     .child(dest_control(p, dest))
                     .child(
                         text(dest_hint(dest))
@@ -800,8 +869,9 @@ fn footer(s: &State, p: &Palette) -> El {
                             .wrap(),
                     ),
             )
-            .child(dialog::button(
+            .child(action_btn(
                 "metadata-apply",
+                Some(&icons::CHECK),
                 apply_label,
                 true,
                 apply_enabled,

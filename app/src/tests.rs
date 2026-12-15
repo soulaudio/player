@@ -10528,9 +10528,9 @@ fn toggling_strategy_persists() {
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
     // Tall enough that the Copy/Move row (below the Multi-disc albums picker,
-    // itself below the new Listening History card) is inside the viewport, a
-    // click only lands on a visible control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1300.0), env);
+    // the Listening History card, and the Metadata card) is inside the viewport,
+    // so a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-move");
     assert_eq!(

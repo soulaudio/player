@@ -1000,6 +1000,7 @@ struct State {
     /// length, limit)`. The shelf otherwise rebuilt an O(albums) album->index by-key map EVERY
     /// frame Home was visible (the default landing route). Recomputed only when the library,
     /// the play history, or the requested count changes. See [`State::recently_played_albums`].
+    #[allow(clippy::type_complexity)]
     recently_played_cache:
         std::cell::RefCell<Option<(u64, usize, usize, std::rc::Rc<[views::albums::Album]>)>>,
     /// The open Genre detail page's filtered track list `(library indices, ids)`,

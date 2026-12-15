@@ -113,6 +113,7 @@ mod updater;
 // unit-tested on Linux/Windows CI too and `State` can name its types.
 mod macos_menu;
 mod media_session;
+mod metadata_manager;
 mod missing;
 mod notify;
 mod open_files;
@@ -977,6 +978,15 @@ struct State {
     /// album row but is dropped from the album's play context; it plays normally
     /// everywhere else. Each hide/show persists through the store itself.
     hidden: hidden::HiddenStore,
+    /// The Metadata Manager's review-SESSION state (candidates derived from
+    /// the library's path-inferred/unresolved tracks, their guesses' accepted
+    /// state, the write destination), see [`metadata_manager::MetadataManager`].
+    /// NOT durable (unlike `hidden`/`playlists` above): the durable truth is
+    /// the host-owned metadata overlay. Default-constructed here; rebuilt
+    /// lazily when the Manager's view opens (a later task), not at startup.
+    #[allow(dead_code)]
+    // no view/route reads it yet; the Manager view lands in a following task
+    metadata_mgr: metadata_manager::MetadataManager,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1923,6 +1933,7 @@ impl State {
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
             hidden,
+            metadata_mgr: metadata_manager::MetadataManager::default(),
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,

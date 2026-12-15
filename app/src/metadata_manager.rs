@@ -1,0 +1,577 @@
+//! The Metadata Manager's review-SESSION state: which library tracks have a
+//! path-inferred or unresolved Tier-1 field, how confident each guess is, and
+//! which guesses the user has accepted into a pending write batch.
+//!
+//! This is NOT a durable store (unlike [`crate::hidden::HiddenStore`] or
+//! [`crate::playlists::PlaylistStore`]): the durable truth lives host-side, in
+//! the reversible metadata overlay (`soul_player_backend::metadata::OverlayStore`,
+//! persisted to `.soul/metadata/overrides.toml`) and the destructive embed
+//! writer, both reached through [`soul_player_host::PlayerHandle::apply_metadata_edits`].
+//! This module only *derives* a review session from the live [`TrackView`]
+//! projection ([`MetadataManager::rebuild`]) and *collects* the user's
+//! accepted guesses into a batch of [`TrackEdit`]s
+//! ([`MetadataManager::pending_edits`]) for that host seam to apply. Nothing
+//! here calls the host: wiring a view, a route, and the actual
+//! `apply_metadata_edits` call is later work (the view in a following task,
+//! the filename->tag pattern engine in the task after that).
+#![forbid(unsafe_code)]
+// A complete state slice staged ahead of its callers: no view/route reads
+// `State::metadata_mgr` or calls these methods yet (the view lands in a
+// following task, the pattern engine in the one after that). Mirrors
+// `app/src/ui.rs`'s `#![allow(dead_code)]` ("a complete scale, not every rung
+// has a caller yet").
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use soul_player_host::{MetaDest, MetaField, TrackEdit, TrackView, WriteReport, field_bits};
+
+/// The filename->tag pattern [`MetadataManager`] starts with, in the same
+/// `{Token}` style the managed-library organizer's path templates use (see
+/// `organize_job::template_for`), so a user already familiar with one reads
+/// the other. Unused until the pattern engine lands; stored here only so the
+/// field has a sensible seed value rather than an empty string.
+const DEFAULT_PATTERN: &str = "{Artist}/{Album}/{Track} - {Title}";
+
+/// How confident a path-inferred guess is, decoded from [`TrackView::confidence`]'s
+/// 2-bit-per-field packing. Mirrors the host's packing 1:1 (`None` = 0 ... `High`
+/// = 3); see [`field_bits`] for which 2-bit slot belongs to which field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Conf {
+    #[default]
+    None,
+    Low,
+    Med,
+    High,
+}
+
+impl Conf {
+    /// Decode a confidence value already shifted down to its low 2 bits (any
+    /// higher bits are masked off, so a caller can pass the raw shifted field
+    /// without pre-masking). `3` and above outside `0..=3` cannot occur given
+    /// the mask, but this never panics regardless.
+    fn from_bits(bits: u16) -> Conf {
+        match bits & 0b11 {
+            1 => Conf::Low,
+            2 => Conf::Med,
+            3 => Conf::High,
+            _ => Conf::None,
+        }
+    }
+}
+
+/// A UI-local mirror of the host's [`MetaField`] (the editable Tier-1 fields),
+/// kept distinct from the host wire type so a review session's shape never
+/// silently drifts with the host contract. One variant per [`field_bits`] bit,
+/// in the same order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiField {
+    Title,
+    Artist,
+    Album,
+    AlbumArtist,
+    Year,
+    Track,
+    Disc,
+}
+
+impl UiField {
+    /// Every field, in [`field_bits`] order (also the `inferred`/`confidence`
+    /// packing order).
+    const ALL: [UiField; 7] = [
+        UiField::Title,
+        UiField::Artist,
+        UiField::Album,
+        UiField::AlbumArtist,
+        UiField::Year,
+        UiField::Track,
+        UiField::Disc,
+    ];
+
+    /// This field's bit in [`TrackView::inferred`] / [`TrackView::confidence`].
+    fn bit(self) -> u16 {
+        match self {
+            UiField::Title => field_bits::TITLE,
+            UiField::Artist => field_bits::ARTIST,
+            UiField::Album => field_bits::ALBUM,
+            UiField::AlbumArtist => field_bits::ALBUM_ARTIST,
+            UiField::Year => field_bits::YEAR,
+            UiField::Track => field_bits::TRACK,
+            UiField::Disc => field_bits::DISC,
+        }
+    }
+
+    /// The host's wire [`MetaField`] this mirrors, used when building a
+    /// [`TrackEdit`] for the host write seam.
+    fn to_meta_field(self) -> MetaField {
+        match self {
+            UiField::Title => MetaField::Title,
+            UiField::Artist => MetaField::Artist,
+            UiField::Album => MetaField::Album,
+            UiField::AlbumArtist => MetaField::AlbumArtist,
+            UiField::Year => MetaField::Year,
+            UiField::Track => MetaField::Track,
+            UiField::Disc => MetaField::Disc,
+        }
+    }
+
+    /// This field's current value on `track`, as a plain string (the two
+    /// numeric fields render as bare numbers, a `0`/unknown reads as absent).
+    /// The year prefers `original_date` over `release_date`, the same
+    /// precedence the rest of the UI uses.
+    fn value_of(self, track: &TrackView) -> Option<String> {
+        match self {
+            UiField::Title => track.title.clone(),
+            UiField::Artist => track.artist.as_deref().map(str::to_string),
+            UiField::Album => track.album.as_deref().map(str::to_string),
+            UiField::AlbumArtist => track.album_artist.as_deref().map(str::to_string),
+            UiField::Year => {
+                let packed = if track.original_date != 0 {
+                    track.original_date
+                } else {
+                    track.release_date
+                };
+                let year = packed >> 9;
+                (year != 0).then(|| year.to_string())
+            }
+            UiField::Track => (track.track_no != 0).then(|| track.track_no.to_string()),
+            UiField::Disc => (track.disc_no != 0).then(|| track.disc_no.to_string()),
+        }
+    }
+}
+
+/// One field's path-inferred guess for a [`Candidate`] track: the guessed
+/// value, how confident the importer was, and whether the user has accepted
+/// it into the pending write batch.
+///
+/// `current` is the pre-inference (tag) value, when it is still recoverable.
+/// v1 leaves it `None` always: the importer's path-inference does not hand
+/// back a displaced tag value alongside the inferred one (there usually isn't
+/// one, an inferred field is inferred precisely because the tag was absent),
+/// so the review surface shows only the guess for now.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FieldGuess {
+    pub(crate) field: UiField,
+    pub(crate) current: Option<String>,
+    pub(crate) guessed: Option<String>,
+    pub(crate) confidence: Conf,
+    pub(crate) accepted: bool,
+}
+
+/// A library track flagged for metadata review: at least one Tier-1 field was
+/// path-inferred, or its artist/album is blank with nothing even inferred for
+/// it. Keyed by the track's stable `audio_key` (survives a rescan that
+/// renumbers the volatile catalog id), so a review session stays pinned to the
+/// same tracks across a background rescan.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Candidate {
+    pub(crate) audio_key: u64,
+    /// A human-readable identity for the review row, built from whichever
+    /// Tier-1 fields the track actually has. **Not a filesystem path**:
+    /// `TrackView` is explicitly documented as carrying none ("A library track
+    /// as sent to the UI (no path, no cover bytes)"), by design (no path, no
+    /// cover bytes sent to the UI). This is the best available display label
+    /// in its absence.
+    pub(crate) display_path: String,
+    /// The track's file path for the destructive embed write path. Always
+    /// empty (`PathBuf::new()`) for now: `TrackView` carries no path, and this
+    /// slice only ever produces [`MetaDest::Overlay`] edits, which key purely
+    /// on `audio_key` and explicitly tolerate an empty path (see
+    /// [`TrackEdit::path`]'s own doc: "an overlay-only caller may leave it
+    /// `PathBuf::new()`"). A future `Embed` destination needs the real path
+    /// resolved host-side (e.g. `PlayerHandle::locator_of`) at write time, not
+    /// stored here.
+    pub(crate) path: PathBuf,
+    pub(crate) fields: Vec<FieldGuess>,
+}
+
+/// The Metadata Manager's review session. Default-constructed (no
+/// candidates) by [`State::new`](crate::State::new); rebuilt lazily when the
+/// Manager's view opens (a later task), not necessarily at startup.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MetadataManager {
+    /// Tracks flagged for review by the last [`rebuild`](Self::rebuild).
+    pub(crate) candidates: Vec<Candidate>,
+    /// The editable filename->tag pattern (a later task's pattern engine
+    /// reads/writes this); just stored here for now.
+    pub(crate) pattern: String,
+    /// Where an applied batch would land; the reversible overlay by default.
+    pub(crate) dest: MetaDest,
+    /// The outcome of the last batch actually applied through the host (a
+    /// later task sets this; `rebuild`/the toggles never touch it).
+    pub(crate) last_report: Option<WriteReport>,
+    /// Whether any toggle has moved a guess's `accepted` state away from what
+    /// the last `rebuild` set it to (set by `toggle_field`/`accept_all`/
+    /// `accept_none`; cleared only by a fresh `rebuild`). Lets a later view
+    /// warn before discarding unsaved review decisions.
+    pub(crate) dirty: bool,
+}
+
+impl Default for MetadataManager {
+    fn default() -> Self {
+        Self {
+            candidates: Vec::new(),
+            pattern: DEFAULT_PATTERN.to_string(),
+            dest: MetaDest::Overlay,
+            last_report: None,
+            dirty: false,
+        }
+    }
+}
+
+/// A human-readable identity for a review row, built from whichever Tier-1
+/// fields `track` actually has: `"Artist - Album - Title"`, degrading
+/// gracefully as fields are missing, down to a bare `"Untitled"` for a track
+/// with nothing tagged or inferred at all.
+fn display_label(track: &TrackView) -> String {
+    let mut parts = Vec::new();
+    if let Some(artist) = track.artist.as_deref() {
+        parts.push(artist.to_string());
+    }
+    if let Some(album) = track.album.as_deref() {
+        parts.push(album.to_string());
+    }
+    parts.push(
+        track
+            .title
+            .clone()
+            .unwrap_or_else(|| "Untitled".to_string()),
+    );
+    parts.join(" - ")
+}
+
+impl MetadataManager {
+    /// Rebuild [`candidates`](Self::candidates) from the live library: a
+    /// track is flagged when [`TrackView::inferred`] is non-zero (at least one
+    /// Tier-1 field was path-inferred) OR its artist/album is blank (no tag,
+    /// and nothing inferred for it either, so no field guess would otherwise
+    /// surface it). A fully-tagged track is never a candidate, so review scales
+    /// with the library's actual metadata gaps, not its size.
+    ///
+    /// Replaces the whole candidate list and clears `dirty`; call again after
+    /// `library` changes (a rescan, or a previously applied batch) to pick up
+    /// the fresh state. Leaves `pattern`/`dest`/`last_report` untouched.
+    pub(crate) fn rebuild(&mut self, library: &[TrackView]) {
+        self.candidates = library
+            .iter()
+            .filter(|t| t.inferred != 0 || t.artist.is_none() || t.album.is_none())
+            .map(Self::build_candidate)
+            .collect();
+        self.dirty = false;
+    }
+
+    /// Build one [`Candidate`] from `track`, one [`FieldGuess`] per bit set in
+    /// `track.inferred`. A field's confidence decodes from
+    /// `track.confidence`'s 2-bit slot at `2 * field.trailing_zeros()`
+    /// ([`field_bits`]'s doc); a [`Conf::High`] guess starts pre-accepted, any
+    /// lower confidence starts rejected, so a quick accept-all pass only
+    /// double-checks the guesses the importer itself was unsure about.
+    fn build_candidate(track: &TrackView) -> Candidate {
+        let fields = UiField::ALL
+            .into_iter()
+            .filter(|f| track.inferred & f.bit() != 0)
+            .map(|field| {
+                let shift = 2 * field.bit().trailing_zeros();
+                let confidence = Conf::from_bits(track.confidence >> shift);
+                FieldGuess {
+                    field,
+                    current: None,
+                    guessed: field.value_of(track),
+                    confidence,
+                    accepted: confidence == Conf::High,
+                }
+            })
+            .collect();
+        Candidate {
+            audio_key: track.audio_key,
+            display_path: display_label(track),
+            path: PathBuf::new(),
+            fields,
+        }
+    }
+
+    /// Flip one candidate's one field's acceptance. Out-of-range indices are a
+    /// no-op (defensive; a view only ever passes indices it just iterated).
+    pub(crate) fn toggle_field(&mut self, cand_idx: usize, field_idx: usize) {
+        if let Some(guess) = self
+            .candidates
+            .get_mut(cand_idx)
+            .and_then(|c| c.fields.get_mut(field_idx))
+        {
+            guess.accepted = !guess.accepted;
+            self.dirty = true;
+        }
+    }
+
+    /// Accept every guess across every candidate.
+    pub(crate) fn accept_all(&mut self) {
+        for guess in self.candidates.iter_mut().flat_map(|c| c.fields.iter_mut()) {
+            guess.accepted = true;
+        }
+        self.dirty = true;
+    }
+
+    /// Reject every guess across every candidate (back to the pre-review state).
+    pub(crate) fn accept_none(&mut self) {
+        for guess in self.candidates.iter_mut().flat_map(|c| c.fields.iter_mut()) {
+            guess.accepted = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Collect the accepted guesses into a batch of host [`TrackEdit`]s, one
+    /// per candidate with at least one accepted field (a candidate with none
+    /// accepted contributes nothing, so an all-rejected review yields an empty
+    /// batch rather than a batch of no-op edits).
+    pub(crate) fn pending_edits(&self) -> Vec<TrackEdit> {
+        self.candidates
+            .iter()
+            .filter_map(|c| {
+                let fields: Vec<(MetaField, Option<String>)> = c
+                    .fields
+                    .iter()
+                    .filter(|f| f.accepted)
+                    .map(|f| (f.field.to_meta_field(), f.guessed.clone()))
+                    .collect();
+                if fields.is_empty() {
+                    return None;
+                }
+                Some(TrackEdit {
+                    audio_key: c.audio_key,
+                    path: c.path.clone(),
+                    fields,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A fully-tagged track (nothing inferred, nothing blank) is never a
+    /// candidate; a track with an inferred field, and one with a blank
+    /// artist/album but nothing inferred, both are.
+    #[test]
+    fn rebuild_includes_only_inferred_or_unresolved_tracks() {
+        let fully_tagged = TrackView {
+            audio_key: 1,
+            title: Some("Tagged".into()),
+            artist: Some(Arc::from("An Artist")),
+            album: Some(Arc::from("An Album")),
+            inferred: 0,
+            confidence: 0,
+            ..Default::default()
+        };
+        let inferred_title = TrackView {
+            audio_key: 2,
+            title: Some("Guessed Title".into()),
+            artist: Some(Arc::from("An Artist")),
+            album: Some(Arc::from("An Album")),
+            inferred: field_bits::TITLE,
+            confidence: 3, // High, shift 0
+            ..Default::default()
+        };
+        let blank_artist = TrackView {
+            audio_key: 3,
+            title: Some("Has Title".into()),
+            artist: None,
+            album: Some(Arc::from("An Album")),
+            inferred: 0,
+            confidence: 0,
+            ..Default::default()
+        };
+        let library = [fully_tagged, inferred_title, blank_artist];
+
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&library);
+
+        let keys: Vec<u64> = mgr.candidates.iter().map(|c| c.audio_key).collect();
+        assert_eq!(
+            keys,
+            vec![2, 3],
+            "only the inferred and blank-artist tracks are flagged"
+        );
+    }
+
+    /// A High-confidence inferred field starts pre-accepted; a Low-confidence
+    /// one on the same track starts rejected.
+    #[test]
+    fn high_confidence_field_is_preaccepted_low_is_not() {
+        let shift_title = 2 * field_bits::TITLE.trailing_zeros();
+        let shift_artist = 2 * field_bits::ARTIST.trailing_zeros();
+        let track = TrackView {
+            audio_key: 42,
+            title: Some("Guessed Title".into()),
+            artist: Some(Arc::from("Guessed Artist")),
+            album: Some(Arc::from("An Album")),
+            inferred: field_bits::TITLE | field_bits::ARTIST,
+            confidence: (3 << shift_title) | (1 << shift_artist), // High, Low
+            ..Default::default()
+        };
+
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(std::slice::from_ref(&track));
+
+        let cand = &mgr.candidates[0];
+        let title_guess = cand
+            .fields
+            .iter()
+            .find(|f| f.field == UiField::Title)
+            .unwrap();
+        let artist_guess = cand
+            .fields
+            .iter()
+            .find(|f| f.field == UiField::Artist)
+            .unwrap();
+        assert_eq!(title_guess.confidence, Conf::High);
+        assert!(
+            title_guess.accepted,
+            "a High-confidence guess starts accepted"
+        );
+        assert_eq!(artist_guess.confidence, Conf::Low);
+        assert!(
+            !artist_guess.accepted,
+            "a Low-confidence guess starts rejected"
+        );
+    }
+
+    /// `toggle_field` flips exactly the targeted field's acceptance and
+    /// nothing else, and marks the session dirty.
+    #[test]
+    fn toggle_field_flips_only_the_targeted_guess() {
+        let track = TrackView {
+            audio_key: 7,
+            title: Some("Guessed Title".into()),
+            artist: Some(Arc::from("Guessed Artist")),
+            album: Some(Arc::from("An Album")),
+            inferred: field_bits::TITLE | field_bits::ARTIST,
+            confidence: 0, // both None/low-ish, both start rejected
+            ..Default::default()
+        };
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(std::slice::from_ref(&track));
+        assert!(!mgr.dirty);
+        assert!(!mgr.candidates[0].fields[0].accepted);
+        assert!(!mgr.candidates[0].fields[1].accepted);
+
+        mgr.toggle_field(0, 0);
+        assert!(
+            mgr.candidates[0].fields[0].accepted,
+            "the targeted field flipped on"
+        );
+        assert!(
+            !mgr.candidates[0].fields[1].accepted,
+            "the other field is untouched"
+        );
+        assert!(mgr.dirty);
+
+        mgr.toggle_field(0, 0);
+        assert!(
+            !mgr.candidates[0].fields[0].accepted,
+            "a second toggle flips it back off"
+        );
+    }
+
+    /// An out-of-range index is a no-op, not a panic.
+    #[test]
+    fn toggle_field_out_of_range_is_a_noop() {
+        let mut mgr = MetadataManager::default();
+        mgr.toggle_field(0, 0);
+        assert!(
+            !mgr.dirty,
+            "nothing existed to toggle, so dirty stays false"
+        );
+    }
+
+    /// `accept_all`/`accept_none` set every guess's acceptance across every
+    /// candidate.
+    #[test]
+    fn accept_all_and_accept_none_cover_every_candidate() {
+        let a = TrackView {
+            audio_key: 1,
+            title: Some("A".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::TITLE,
+            confidence: 0,
+            ..Default::default()
+        };
+        let b = TrackView {
+            audio_key: 2,
+            title: Some("B".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::ARTIST,
+            confidence: 0,
+            ..Default::default()
+        };
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&[a, b]);
+
+        mgr.accept_all();
+        assert!(
+            mgr.candidates
+                .iter()
+                .all(|c| c.fields.iter().all(|f| f.accepted))
+        );
+
+        mgr.accept_none();
+        assert!(
+            mgr.candidates
+                .iter()
+                .all(|c| c.fields.iter().all(|f| !f.accepted))
+        );
+    }
+
+    /// `pending_edits` returns one `TrackEdit` per candidate with at least one
+    /// accepted field, keyed by `audio_key`, carrying only the accepted
+    /// field/value pairs mapped to the host's `MetaField`; a candidate with
+    /// nothing accepted contributes no edit at all.
+    #[test]
+    fn pending_edits_returns_only_accepted_fields_keyed_by_audio_key() {
+        let accepted_one = TrackView {
+            audio_key: 100,
+            title: Some("Guessed".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::TITLE | field_bits::ARTIST,
+            confidence: 0,
+            ..Default::default()
+        };
+        let accepted_none = TrackView {
+            audio_key: 200,
+            title: Some("Other".into()),
+            artist: Some(Arc::from("Artist")),
+            album: Some(Arc::from("Album")),
+            inferred: field_bits::ALBUM,
+            confidence: 0,
+            ..Default::default()
+        };
+        let mut mgr = MetadataManager::default();
+        mgr.rebuild(&[accepted_one, accepted_none]);
+
+        // Accept only the TITLE guess on the first candidate; leave the ARTIST
+        // guess (same candidate) and the whole second candidate rejected.
+        mgr.toggle_field(0, 0);
+
+        let edits = mgr.pending_edits();
+        assert_eq!(
+            edits.len(),
+            1,
+            "only the candidate with an accepted field produces an edit"
+        );
+        let edit = &edits[0];
+        assert_eq!(edit.audio_key, 100);
+        assert_eq!(
+            edit.fields.len(),
+            1,
+            "the rejected ARTIST guess is excluded"
+        );
+        assert_eq!(edit.fields[0].0, MetaField::Title);
+        assert_eq!(edit.fields[0].1.as_deref(), Some("Guessed"));
+    }
+}

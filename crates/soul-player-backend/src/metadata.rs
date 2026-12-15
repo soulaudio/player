@@ -117,7 +117,7 @@ pub struct TrackEdit {
 /// overlay backend never partially fails a batch (one in-memory mutate, then one
 /// atomic file write), so `failed` is always empty for it; a future file-tag
 /// backend can report per-track failures here.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteReport {
     /// Number of `TrackEdit`s applied.
     pub applied: usize,

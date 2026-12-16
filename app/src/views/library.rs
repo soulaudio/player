@@ -120,7 +120,7 @@ pub(crate) fn page_search_bar(page: &str, search: El, trailing: Option<El>) -> E
 /// fresh over `s.library` each call: a single cheap pass, not memoized, since
 /// it only runs once per render of the (compact) banner below, never per row.
 fn needs_metadata_count(s: &State) -> usize {
-    crate::metadata_manager::needs_metadata_count(&s.library)
+    s.needs_review_count()
 }
 
 /// A dismissible banner atop the Tracks list: "N tracks need metadata" plus a

@@ -298,7 +298,7 @@ fn music_data_card(s: &State, p: &Palette) -> El {
     // Tracks that still need metadata review, surfaced in the data pane itself (not
     // only the Library banner / universal toast) with a one-press "Review" that opens
     // the Manager. Accent-tinted card = action available, matching the Library banner.
-    let needs_review = crate::metadata_manager::needs_metadata_count(&s.library);
+    let needs_review = s.needs_review_count();
     if needs_review > 0 {
         c = c.child(
             row()

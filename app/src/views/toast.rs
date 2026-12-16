@@ -10,7 +10,7 @@ use rune::{Cursor, El, col, el, icon, row, text};
 
 use soul_player_host::SourceKind;
 
-use crate::metadata_manager::{ApplyNotice, needs_metadata_count};
+use crate::metadata_manager::ApplyNotice;
 use crate::plural::tn;
 use crate::theme::Palette;
 use crate::ui::{Viewport, fx, radius, space, type_};
@@ -235,25 +235,28 @@ fn active_toasts(s: &State) -> Vec<Toast> {
     // while a scan is running (the count churns as the library fills, so wait for the
     // final number), while the Manager is already open (you are reviewing), and right
     // after an Apply (the Applied toast above owns that moment); dismissed otherwise.
-    let pending = needs_metadata_count(&s.library);
-    if pending > 0
-        && s.scan_progress.is_none()
+    if s.scan_progress.is_none()
         && !s.metadata_pending_toast_dismissed
         && !s.metadata_mgr.open
         && s.metadata_mgr.apply_notice.is_none()
     {
-        out.push(Toast {
-            id: ToastId::MetadataPending,
-            icon: &icons::INFO,
-            title: tn("library.needsMetadata", pending),
-            body: None,
-            actions: vec![Action {
-                key: "toast-metadata-review",
-                label: t!("library.reviewMetadata").to_string(),
-                run: crate::open_metadata_manager,
-                primary: true,
-            }],
-        });
+        // Count only once the cheap gates pass (memoized, but this also skips it
+        // entirely in the common dismissed / scanning / reviewing states).
+        let pending = s.needs_review_count();
+        if pending > 0 {
+            out.push(Toast {
+                id: ToastId::MetadataPending,
+                icon: &icons::INFO,
+                title: tn("library.needsMetadata", pending),
+                body: None,
+                actions: vec![Action {
+                    key: "toast-metadata-review",
+                    label: t!("library.reviewMetadata").to_string(),
+                    run: crate::open_metadata_manager,
+                    primary: true,
+                }],
+            });
+        }
     }
 
     out

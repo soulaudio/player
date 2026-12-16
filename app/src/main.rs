@@ -949,6 +949,13 @@ struct State {
     /// fingerprint. The chip row otherwise re-scanned the WHOLE library (every
     /// track's genre, sorted + deduped) every frame while the panel was open.
     album_genre_set_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[String]>)>>,
+    /// The "needs metadata review" track count, memoized by the library fingerprint.
+    /// The universal review toast is derived every frame on every route, so without
+    /// this it would re-scan the WHOLE library each frame; shared by the Tracks
+    /// banner, the toast, and the Settings warning so all three cost one scan per
+    /// library change. The apply-generation is folded into the fingerprint, so an
+    /// Apply re-counts.
+    needs_review_count_cache: std::cell::RefCell<Option<(u64, usize)>>,
     /// The Artists grid's visible-artist indices, memoized by (library fingerprint,
     /// lowercased query). Same per-frame `to_lowercase`-per-artist cost the Albums
     /// grid had; recomputed only when the library or the query changes.
@@ -1958,6 +1965,7 @@ impl State {
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
             visible_albums_cache: std::cell::RefCell::new(None),
             album_genre_set_cache: std::cell::RefCell::new(None),
+            needs_review_count_cache: std::cell::RefCell::new(None),
             visible_artists_cache: std::cell::RefCell::new(None),
             visible_genres_cache: std::cell::RefCell::new(None),
             resolved_playlist_cache: std::cell::RefCell::new(None),
@@ -3098,6 +3106,21 @@ impl State {
     /// The sorted, deduped set of non-empty genres across the library, for the
     /// Albums Filters chip row. Memoized by the library fingerprint so the panel
     /// doesn't re-scan the WHOLE library every frame while it is open.
+    /// Tracks needing metadata review, memoized by the library fingerprint so the
+    /// banner / universal toast / Settings warning share one scan per library
+    /// change instead of re-scanning every frame. See [`needs_review_count_cache`].
+    pub(crate) fn needs_review_count(&self) -> usize {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, n)) = self.needs_review_count_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return *n;
+        }
+        let n = metadata_manager::needs_metadata_count(&self.library);
+        *self.needs_review_count_cache.borrow_mut() = Some((fp, n));
+        n
+    }
+
     pub(crate) fn album_genre_set(&self) -> std::rc::Rc<[String]> {
         let fp = self.library_fingerprint();
         if let Some((cfp, set)) = self.album_genre_set_cache.borrow().as_ref()
@@ -5779,12 +5802,17 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
         },
         Err(err) => metadata_manager::ApplyNotice::Failed(err.to_string()),
     });
+    // Bump the apply generation ONLY on a successful write: mixed into
+    // library_fingerprint, it forces every memoized album/artist/track/genre
+    // grouping to rebuild (the fingerprint's sampling alone can miss a handful
+    // of changed tracks). A hard failure wrote nothing, so skip the rebuild.
+    let wrote = result.is_ok();
     s.metadata_mgr.last_report = result.ok();
-    // Refetch the library so the applied overrides show, bump the apply
-    // generation so every memoized album/artist/track/genre grouping rebuilds
-    // (the fingerprint's sampling alone can miss a handful of changed tracks),
-    // and rebuild the review session so applied tracks drop out of it.
-    s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+    if wrote {
+        s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+    }
+    // Refetch the library so applied overrides show and rebuild the review
+    // session so applied tracks drop out of it.
     s.library = s.host.views_by(s.sort_axis);
     s.metadata_mgr.rebuild(&s.library);
 }

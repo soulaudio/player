@@ -217,6 +217,9 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
         .border(1.0, p.border)
         .child(header_bar(s, p))
         .child(toolbar(s, p));
+    if let Some(bar) = bulk_bar(s, p) {
+        card = card.child(bar);
+    }
     if !compact {
         card = card.child(grid_header(p));
     }
@@ -258,6 +261,104 @@ pub(crate) fn commit_meta_edit(s: &mut State) {
         let value = s.metadata_edit_buf.text.clone();
         s.metadata_mgr.set_manual(key, field, value);
     }
+}
+
+/// (All tracks) apply the bulk bar's value to `field` on every selected track,
+/// then clear the value input (the selection stays, so several fields can be set
+/// in a row).
+pub(crate) fn apply_bulk_field(s: &mut State, field: UiField) {
+    let value = s.metadata_bulk_buf.text.clone();
+    s.metadata_mgr.set_selected_field(field, &value);
+    s.metadata_bulk_buf = rune::TextEdit::new("");
+}
+
+/// (All tracks) a leading tick that adds/removes a track from the bulk selection.
+fn select_checkbox(p: &Palette, key: u64, selected: bool) -> El {
+    let mut mark = el()
+        .w(18.0)
+        .h(18.0)
+        .radius(radius::XS)
+        .center()
+        .border(1.0, if selected { p.primary } else { p.border });
+    if selected {
+        mark = mark
+            .fill(p.primary)
+            .child(icon(&icons::CHECK, 12.0).color(p.bg));
+    }
+    el().key(format!("meta-select-{key}"))
+        .role("button")
+        .label(t!("metadata.selectTrack").to_string())
+        .focusable(true)
+        .w(CHECK_W)
+        .center()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.metadata_mgr.toggle_selected(key))
+        .child(mark)
+}
+
+/// (All tracks) the bulk bar shown when any track is ticked: a count, a value
+/// input, and one button per common field that writes the value to every
+/// selected track at once, plus a clear-selection. `None` outside All-tracks or
+/// when nothing is selected.
+fn bulk_bar(s: &State, p: &Palette) -> Option<El> {
+    use crate::metadata_manager::MetadataMode;
+    if s.metadata_mgr.mode != MetadataMode::AllTracks || s.metadata_mgr.selected.is_empty() {
+        return None;
+    }
+    let n = s.metadata_mgr.selected.len();
+    let set_btn = |field: UiField| {
+        dialog::button(
+            &format!("meta-bulk-set-{}", field_slug(field)),
+            field_label(field),
+            false,
+            true,
+            p,
+            move |s: &mut State| apply_bulk_field(s, field),
+        )
+    };
+    Some(
+        row()
+            .key("metadata-bulk-bar")
+            .center_y()
+            .gap(space::SM)
+            .flex_wrap()
+            .px(PAD)
+            .pb(space::SM)
+            .child(
+                text(t!("metadata.bulk.nSelected", n => n).to_string())
+                    .font(type_::LABEL)
+                    .color(p.text_secondary),
+            )
+            .child(
+                library::search_box(
+                    &s.metadata_bulk_buf,
+                    "metadata-bulk-value",
+                    t!("metadata.bulk.setValue").to_string(),
+                    p,
+                    |s: &mut State| &mut s.metadata_bulk_buf,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .max_w(SEARCH_W),
+            )
+            .child(set_btn(UiField::Album))
+            .child(set_btn(UiField::Artist))
+            .child(set_btn(UiField::AlbumArtist))
+            .child(
+                el().key("metadata-bulk-clearsel")
+                    .role("button")
+                    .label(t!("metadata.bulk.clearSelection").to_string())
+                    .help(t!("metadata.bulk.clearSelection").to_string())
+                    .focusable(true)
+                    .px(space::MD)
+                    .py(space::XS)
+                    .radius(radius::SM)
+                    .cursor(Cursor::Pointer)
+                    .hover(p.fg.alpha(fx::HOVER))
+                    .child(icon(&icons::X, 14.0).color(p.text_secondary))
+                    .on_press(|s: &mut State| s.metadata_mgr.clear_selected()),
+            ),
+    )
 }
 
 /// The title row: "Fix Tags", a one-line summary of how many tracks need review,
@@ -583,6 +684,7 @@ fn all_tracks_rows(s: &State, query: &str) -> Vec<MetaRow> {
 /// so both tabs line up under the same grid header.
 fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, compact: bool) -> El {
     let expanded = s.metadata_mgr.is_expanded(audio_key);
+    let selected = s.metadata_mgr.is_selected(audio_key);
     let identity = track.title.clone().unwrap_or_default();
     if compact {
         let mut stack = col()
@@ -592,11 +694,19 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
             .py(space::SM)
             .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
             .child(
-                text(identity)
-                    .font(type_::ITEM_STRONG)
-                    .color(p.fg)
+                row()
+                    .center_y()
+                    .gap(space::MD)
                     .min_w(0.0)
-                    .wrap(),
+                    .child(select_checkbox(p, audio_key, selected))
+                    .child(
+                        text(identity)
+                            .font(type_::ITEM_STRONG)
+                            .color(p.fg)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
             );
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
             stack = stack.child(labelled_edit_row(p, s, audio_key, field, track));
@@ -629,7 +739,14 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
         .py(space::SM)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
         .hover(p.fg.alpha(0.03))
-        .child(main);
+        .child(
+            row()
+                .center_y()
+                .gap(space::MD)
+                .min_w(0.0)
+                .child(select_checkbox(p, audio_key, selected))
+                .child(main),
+        );
     if expanded {
         let mut detail = col()
             .key(format!("meta-detail-{audio_key}"))

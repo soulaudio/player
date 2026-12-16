@@ -2516,6 +2516,8 @@ fn metadata_modal_fits_in_every_locale() {
                         crate::metadata_manager::UiField::Album,
                         "Editing",
                     );
+                    // A ticked track raises the bulk bar, so it is measured too.
+                    s.metadata_mgr.toggle_selected(key);
                 }
                 apply_locale(loc);
                 let mut rt = Runtime::new(s, view, viewport, env);

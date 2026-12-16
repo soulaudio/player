@@ -284,6 +284,8 @@ pub(crate) struct MetadataManager {
     /// field)`. Folded into [`pending_edits`](Self::pending_edits) and written by
     /// the same Apply path as accepted guesses; a manual value wins over a guess.
     pub(crate) manual: std::collections::HashMap<(u64, UiField), String>,
+    /// (All tracks) the `audio_key`s ticked for a bulk "Set field" action.
+    pub(crate) selected: HashSet<u64>,
 }
 
 /// The Manager's two tabs: [`Review`](MetadataMode::Review) is the scanner-flagged
@@ -313,6 +315,7 @@ impl Default for MetadataManager {
             mode: MetadataMode::Review,
             editing: None,
             manual: std::collections::HashMap::new(),
+            selected: HashSet::new(),
         }
     }
 }
@@ -496,6 +499,37 @@ impl MetadataManager {
     pub(crate) fn clear_manual(&mut self) {
         self.manual.clear();
         self.editing = None;
+        self.selected.clear();
+    }
+
+    /// (All tracks) toggle whether a track is ticked for a bulk "Set field".
+    pub(crate) fn toggle_selected(&mut self, key: u64) {
+        if !self.selected.remove(&key) {
+            self.selected.insert(key);
+        }
+    }
+
+    /// (All tracks) whether a track is in the bulk selection.
+    pub(crate) fn is_selected(&self, key: u64) -> bool {
+        self.selected.contains(&key)
+    }
+
+    /// (All tracks) clear the bulk selection without touching any edits.
+    pub(crate) fn clear_selected(&mut self) {
+        self.selected.clear();
+    }
+
+    /// (All tracks) set one field to `value` on every selected track at once:
+    /// each becomes a manual edit (a blank value clears that field's edit). The
+    /// selection is left intact so several fields can be set in a row.
+    pub(crate) fn set_selected_field(&mut self, field: UiField, value: &str) {
+        // Take the set out so `set_manual` can borrow `self` mutably while we
+        // iterate, then put it back (the selection survives a bulk set).
+        let selected = std::mem::take(&mut self.selected);
+        for &key in &selected {
+            self.set_manual(key, field, value.to_string());
+        }
+        self.selected = selected;
     }
 
     /// Whether `cand` clears the active [`conf_filter`](Self::conf_filter): it
@@ -713,6 +747,25 @@ mod tests {
         // clear_manual drops everything (as a successful Apply does).
         mgr.set_manual(7, UiField::Title, "X".into());
         mgr.clear_manual();
+        assert!(!mgr.has_pending_edits());
+    }
+
+    #[test]
+    fn bulk_set_field_writes_to_every_selected_track() {
+        let mut mgr = MetadataManager::default();
+        mgr.toggle_selected(10);
+        mgr.toggle_selected(20);
+        assert!(mgr.is_selected(10) && mgr.is_selected(20));
+        mgr.set_selected_field(UiField::Album, "Bulk Album");
+        assert_eq!(mgr.manual_value(10, UiField::Album), Some("Bulk Album"));
+        assert_eq!(mgr.manual_value(20, UiField::Album), Some("Bulk Album"));
+        assert_eq!(mgr.pending_count(), 2, "both selected tracks get an edit");
+        // Toggling a track off removes just it from the selection.
+        mgr.toggle_selected(10);
+        assert!(!mgr.is_selected(10) && mgr.is_selected(20));
+        // clear_manual drops both the edits and the selection.
+        mgr.clear_manual();
+        assert!(!mgr.is_selected(20));
         assert!(!mgr.has_pending_edits());
     }
 

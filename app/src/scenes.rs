@@ -682,6 +682,16 @@ pub(crate) fn scene_metadata_all(s: &mut State) {
         .set_mode(crate::metadata_manager::MetadataMode::AllTracks);
 }
 
+/// All tracks with two rows ticked, so `--snap` shows the bulk "Set field" bar.
+pub(crate) fn scene_metadata_bulk(s: &mut State) {
+    scene_metadata_all(s);
+    // Disjoint field borrows: the loop reads `s.library` while mutating
+    // `s.metadata_mgr`, so no intermediate collect is needed.
+    for t in s.library.iter().take(2) {
+        s.metadata_mgr.toggle_selected(t.audio_key);
+    }
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

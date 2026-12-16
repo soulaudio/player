@@ -1723,6 +1723,9 @@ struct State {
     /// any (`metadata_mgr.editing` says which cell). On State for the same reason
     /// as `metadata_search`: `rune::TextEdit` is not `Clone`/`PartialEq`.
     pub(crate) metadata_edit_buf: rune::TextEdit,
+    /// (All tracks) the value typed into the bulk "Set field" bar, applied to every
+    /// selected track at once. On State for the same reason as `metadata_search`.
+    pub(crate) metadata_bulk_buf: rune::TextEdit,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2166,6 +2169,7 @@ impl State {
             library_search: rune::TextEdit::new(""),
             metadata_search: rune::TextEdit::new(""),
             metadata_edit_buf: rune::TextEdit::new(""),
+            metadata_bulk_buf: rune::TextEdit::new(""),
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),
@@ -7700,6 +7704,7 @@ fn main() -> anyhow::Result<()> {
             ("metadata-cs", scene_metadata_cs),
             ("metadata-ja", scene_metadata_ja),
             ("metadata-all", scene_metadata_all),
+            ("metadata-bulk", scene_metadata_bulk),
             ("grid", scene_grid),
             ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),

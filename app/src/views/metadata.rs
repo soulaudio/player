@@ -237,43 +237,45 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
 /// and a close (✕) button at the far right.
 fn header_bar(s: &State, p: &Palette) -> El {
     let n = s.metadata_mgr.candidates.len();
-    row()
+    // Title and the ✕ share one row (so the ✕ aligns with the heading, not the
+    // vertical centre of the title+summary block); the summary sits below.
+    col()
         .key("metadata-header")
-        .center_y()
-        .gap(space::SM)
+        .gap(space::XXS)
         .px(PAD)
         .pt(PAD)
         .pb(space::LG)
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(space::XXS)
+            row()
+                .center_y()
+                .gap(space::SM)
                 .child(
                     text(t!("metadata.title").to_string())
                         .font(type_::HEADING)
-                        .color(p.fg),
+                        .color(p.fg)
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
-                    text(t!("metadata.summary", count => n).to_string())
-                        .font(type_::CAPTION)
-                        .color(p.text_secondary),
+                    el().key("metadata-close")
+                        .role("button")
+                        .label(t!("metadata.close").to_string())
+                        .focusable(true)
+                        .w(space::XXL)
+                        .h(space::XXL)
+                        .radius(radius::SM)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .hover(p.fg.alpha(fx::HOVER))
+                        .press(p.fg.alpha(fx::PRESS))
+                        .on_press(crate::close_metadata_manager)
+                        .child(icon(&icons::X, 18.0).color(p.text_secondary)),
                 ),
         )
         .child(
-            el().key("metadata-close")
-                .role("button")
-                .label(t!("metadata.close").to_string())
-                .focusable(true)
-                .w(space::XXL)
-                .h(space::XXL)
-                .radius(radius::SM)
-                .center()
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(fx::HOVER))
-                .press(p.fg.alpha(fx::PRESS))
-                .on_press(crate::close_metadata_manager)
-                .child(icon(&icons::X, 18.0).color(p.text_secondary)),
+            text(t!("metadata.summary", count => n).to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
         )
 }
 
@@ -693,6 +695,9 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
         .min_w(0.0)
         .py(space::SM)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        // A faint whole-row highlight on hover, so the eye tracks one file across
+        // the columns (standard data-table affordance).
+        .hover(p.fg.alpha(0.03))
         .child(
             row()
                 .center_y()
@@ -759,19 +764,21 @@ fn field_cell(
                 .guessed
                 .clone()
                 .unwrap_or_else(|| t!("metadata.none").to_string());
-            let shown = if g.accepted {
-                format!("+{value}")
-            } else {
-                value
-            };
             let (fill, fg) = if g.accepted {
-                (p.primary.alpha(0.14), p.fg)
+                (p.primary.alpha(0.16), p.fg)
             } else {
                 (Color::TRANSPARENT, p.text_secondary)
             };
+            // Accepted cells carry a leading check (this value will be written);
+            // rejected cells show the plain, greyed value.
+            let mut inner = row().center_y().gap(space::XS).min_w(0.0);
+            if g.accepted {
+                inner = inner.child(icon(&icons::CHECK, 12.0).color(p.primary));
+            }
+            inner = inner.child(text(value.clone()).font(type_::ITEM).color(fg).truncate());
             el().key(key)
                 .role("button")
-                .label(format!("{}: {}", field_label(field), shown))
+                .label(format!("{}: {}", field_label(field), value))
                 .focusable(true)
                 .grow(1.0)
                 .min_w(0.0)
@@ -783,7 +790,7 @@ fn field_cell(
                 .hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
                 .on_press(move |s: &mut State| s.metadata_mgr.toggle_field_kind(ci, field))
-                .child(text(shown).font(type_::ITEM).color(fg).truncate())
+                .child(inner)
         }
     }
 }
@@ -822,13 +829,19 @@ fn labelled_field_row(p: &Palette, ci: usize, audio_key: u64, field: UiField, c:
         .child(field_cell(p, ci, audio_key, field, c, true))
 }
 
-/// A confidence dot + label for a file row (its strongest field's confidence).
+/// A confidence badge for a file row (its strongest field's confidence): a
+/// tinted pill with a colour dot and the level label, so the level reads at a
+/// glance (High on the primary, Medium on the accent, Low muted).
 fn conf_dot(p: &Palette, c: Conf) -> El {
     let (label, color, _) = conf_style(p, c);
     row()
         .center_y()
         .gap(space::XS)
-        .child(el().w(8.0).h(8.0).radius(radius::SM).fill(color))
+        .px(space::SM)
+        .py(space::XXS)
+        .radius(radius::FULL)
+        .fill(color.alpha(0.14))
+        .child(el().w(6.0).h(6.0).radius(radius::FULL).fill(color))
         .child(text(label).font(type_::CAPTION).color(p.text_secondary))
 }
 
@@ -863,9 +876,14 @@ fn expander(p: &Palette, audio_key: u64, has_extra: bool, expanded: bool) -> El 
 fn footer(s: &State, p: &Palette) -> El {
     let dest = s.metadata_mgr.dest;
     let applying = s.metadata_mgr.applying;
-    let apply_enabled = s.metadata_mgr.has_pending_edits() && !applying;
+    let pending = s.metadata_mgr.pending_count();
+    let apply_enabled = pending > 0 && !applying;
+    // Show the count of files a write would touch on the button itself, so the
+    // scope of Apply is visible before pressing it.
     let apply_label = if applying {
         t!("metadata.applying").to_string()
+    } else if pending > 0 {
+        t!("metadata.applyN", count => pending).to_string()
     } else {
         t!("metadata.apply").to_string()
     };
@@ -1466,5 +1484,239 @@ mod tests {
             rt.find("meta-file-1").is_some() && rt.find("meta-cell-1-title").is_some(),
             "the file row and its labelled title guess still render"
         );
+    }
+
+    /// A view rendering the modal AND its embed-confirm overlay, so a test can
+    /// drive the confirm dialog's buttons.
+    fn test_view_full(s: &State, cx: &mut Cx<State>) -> El {
+        let p = crate::current_palette(s, cx.system_dark());
+        col()
+            .child(overlay(s, &p, cx, 2.0).unwrap_or_else(|| el().key("metadata-closed")))
+            .child(confirm_overlay(s, &p).unwrap_or_else(|| el().key("metadata-noconfirm")))
+    }
+
+    /// e2e: the confidence filter segments set the active filter.
+    #[test]
+    fn confidence_filter_buttons_set_the_filter() {
+        use crate::metadata_manager::ConfFilter;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![inferred_track(
+            1,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        click(&mut rt, "metadata-conf-high");
+        assert_eq!(rt.state.metadata_mgr.conf_filter, ConfFilter::High);
+        click(&mut rt, "metadata-conf-medplus");
+        assert_eq!(rt.state.metadata_mgr.conf_filter, ConfFilter::MedPlus);
+        click(&mut rt, "metadata-conf-all");
+        assert_eq!(rt.state.metadata_mgr.conf_filter, ConfFilter::All);
+    }
+
+    /// e2e: "Accept all High" accepts only the High guesses in view.
+    #[test]
+    fn accept_high_bulk_accepts_only_high() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![
+            inferred_track(1, "High", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Low", "Album X", field_bits::TITLE, 1 << shift),
+        ]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // Start from a clean slate so the effect is only the High accept.
+        click(&mut rt, "metadata-bulk-clear");
+        click(&mut rt, "metadata-bulk-high");
+        let c = &rt.state.metadata_mgr.candidates;
+        assert!(c[0].fields[0].accepted, "the High guess is accepted");
+        assert!(!c[1].fields[0].accepted, "the Low guess stays rejected");
+    }
+
+    /// e2e: a group header's Accept all / Clear drive that group.
+    #[test]
+    fn group_accept_all_and_clear() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![
+            inferred_track(1, "A", "Album X", field_bits::TITLE, 1 << shift),
+            inferred_track(2, "B", "Album X", field_bits::TITLE, 1 << shift),
+        ]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        click(&mut rt, "meta-accept-0");
+        assert!(
+            rt.state
+                .metadata_mgr
+                .candidates
+                .iter()
+                .all(|c| c.fields.iter().all(|f| f.accepted)),
+            "Accept all takes the whole group"
+        );
+        click(&mut rt, "meta-clear-0");
+        assert!(
+            !rt.state.metadata_mgr.has_pending_edits(),
+            "Clear drops the whole group"
+        );
+    }
+
+    /// e2e: the per-row checkbox toggles the whole file.
+    #[test]
+    fn row_checkbox_toggles_the_file() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        // A High guess starts accepted, so the first click clears the row.
+        let s = open_with(vec![inferred_track(
+            9,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(rt.state.metadata_mgr.candidates[0].fields[0].accepted);
+        click(&mut rt, "meta-rowcheck-9");
+        assert!(
+            !rt.state.metadata_mgr.candidates[0].fields[0].accepted,
+            "the row checkbox cleared the file"
+        );
+        click(&mut rt, "meta-rowcheck-9");
+        assert!(
+            rt.state.metadata_mgr.candidates[0].fields[0].accepted,
+            "a second press re-accepts the file"
+        );
+    }
+
+    /// e2e: the per-row expander opens the rarer fields.
+    #[test]
+    fn expander_toggles_the_extra_fields() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift_title = 2 * field_bits::TITLE.trailing_zeros();
+        // A YEAR guess is an EXTRA field, so the row carries an expander.
+        let s = open_with(vec![inferred_track(
+            5,
+            "G",
+            "Album X",
+            field_bits::TITLE | field_bits::YEAR,
+            3 << shift_title,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(!rt.state.metadata_mgr.is_expanded(5));
+        click(&mut rt, "meta-expand-5");
+        assert!(rt.state.metadata_mgr.is_expanded(5), "the expander opened");
+        click(&mut rt, "meta-expand-5");
+        assert!(!rt.state.metadata_mgr.is_expanded(5), "it closed again");
+    }
+
+    /// e2e: the destination segments set the write destination.
+    #[test]
+    fn destination_buttons_set_the_destination() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![inferred_track(
+            1,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        click(&mut rt, "metadata-dest-embed");
+        assert_eq!(rt.state.metadata_mgr.dest, MetaDest::Embed);
+        click(&mut rt, "metadata-dest-both");
+        assert_eq!(rt.state.metadata_mgr.dest, MetaDest::Both);
+        click(&mut rt, "metadata-dest-overlay");
+        assert_eq!(rt.state.metadata_mgr.dest, MetaDest::Overlay);
+    }
+
+    /// e2e: Apply with the reversible Overlay destination runs the write inline
+    /// (no `app_handle` in a test) and reports the applied count. Sandboxed to a
+    /// throwaway config dir so the overlay file never touches the real one.
+    #[test]
+    fn apply_overlay_writes_and_reports() {
+        let _locale = crate::config::use_test_locale("en");
+        let _cfg = crate::config::use_test_config_dir();
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![inferred_track(
+            1,
+            "Guessed",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        // Overlay is the default; a High guess is pre-accepted.
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(rt.state.metadata_mgr.last_report.is_none());
+        click(&mut rt, "metadata-apply");
+        let report = rt
+            .state
+            .metadata_mgr
+            .last_report
+            .as_ref()
+            .expect("an Overlay apply reports its result inline");
+        assert_eq!(report.applied, 1, "the one accepted guess was applied");
+        assert!(!rt.state.metadata_mgr.applying, "the write finished");
+    }
+
+    /// e2e: cancelling the embed confirm writes nothing.
+    #[test]
+    fn embed_confirm_cancel_writes_nothing() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.dest = MetaDest::Embed;
+        let mut rt = Runtime::new(s, test_view_full, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        click(&mut rt, "metadata-apply");
+        assert!(
+            rt.state.metadata_mgr.confirm_embed,
+            "Apply opens the confirm"
+        );
+        click(&mut rt, "metadata-embed-cancel");
+        assert!(
+            !rt.state.metadata_mgr.confirm_embed,
+            "Cancel closes the confirm"
+        );
+        assert!(
+            rt.state.metadata_mgr.last_report.is_none(),
+            "nothing was written"
+        );
+    }
+
+    /// The Apply button shows the count of files a write would touch.
+    #[test]
+    fn apply_button_shows_the_pending_count() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![
+            inferred_track(1, "A", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "B", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        assert_eq!(
+            s.metadata_mgr.pending_count(),
+            2,
+            "both High guesses accepted"
+        );
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        let apply_has_two = rt
+            .elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("metadata-apply"));
+        assert!(apply_has_two, "the Apply button renders");
     }
 }

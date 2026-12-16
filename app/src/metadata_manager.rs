@@ -561,6 +561,16 @@ impl MetadataManager {
             .any(|c| c.fields.iter().any(|f| f.accepted))
     }
 
+    /// How many files have at least one accepted guess, i.e. how many
+    /// [`TrackEdit`]s [`pending_edits`](Self::pending_edits) would yield. Shown on
+    /// the Apply button so the user sees how many files a write would touch.
+    pub(crate) fn pending_count(&self) -> usize {
+        self.candidates
+            .iter()
+            .filter(|c| c.fields.iter().any(|f| f.accepted))
+            .count()
+    }
+
     /// Collect the accepted guesses into a batch of host [`TrackEdit`]s, one
     /// per candidate with at least one accepted field (a candidate with none
     /// accepted contributes nothing, so an all-rejected review yields an empty

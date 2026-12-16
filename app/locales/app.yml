@@ -271,6 +271,13 @@ metadata.apply:
   zh: '应用'
   cs: 'Použít'
   ja: '適用'
+metadata.applyN:
+  en: 'Apply %{count}'
+  de: '%{count} anwenden'
+  es: 'Aplicar %{count}'
+  zh: '应用 %{count}'
+  cs: 'Použít %{count}'
+  ja: '%{count} 件を適用'
 metadata.applyHint:
   en: 'Applying is coming soon.'
   de: 'Anwenden folgt in Kürze.'

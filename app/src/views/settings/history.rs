@@ -174,6 +174,7 @@ pub(super) fn listening_history_card(s: &State, p: &Palette) -> El {
             t!("settings.history.enable").to_string(),
             t!("settings.history.enableDesc").to_string(),
             enabled,
+            true, // the master toggle is always interactive
             |s: &mut State| crate::set_history_enabled(s, !s.history.enabled()),
             p,
         ))
@@ -181,7 +182,11 @@ pub(super) fn listening_history_card(s: &State, p: &Palette) -> El {
             "history-share",
             t!("settings.history.share").to_string(),
             t!("settings.history.shareDesc").to_string(),
+            // Gated by the master "Record history" toggle: inert (not pressable) while recording
+            // is off, so a press can't silently flip the stored share preference with no visible
+            // change (the switch renders off regardless while the master is off).
             share_on,
+            enabled,
             |s: &mut State| {
                 crate::set_history_share_servers(s, !crate::config::load_history_share_servers());
             },

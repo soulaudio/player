@@ -769,6 +769,7 @@ fn output_card(s: &State, p: &Palette) -> El {
             t!("settings.followDefault").to_string(),
             t!("settings.followDefaultDesc").to_string(),
             s.follow_default,
+            true,
             |s: &mut State| crate::set_follow_default(s, !s.follow_default),
             p,
         ))
@@ -1544,6 +1545,7 @@ fn automatic_updates_card(s: &State, p: &Palette) -> El {
             t!("settings.autoCheck").to_string(),
             t!("settings.autoCheckDesc").to_string(),
             s.update.auto_check,
+            true,
             |s: &mut State| {
                 let on = !s.update.auto_check;
                 crate::updater::set_auto_check(s, on);
@@ -1555,6 +1557,7 @@ fn automatic_updates_card(s: &State, p: &Palette) -> El {
             t!("settings.autoInstall").to_string(),
             t!("settings.autoInstallDesc").to_string(),
             s.update.auto_install,
+            true,
             |s: &mut State| {
                 let on = !s.update.auto_install;
                 crate::updater::set_auto_install(s, on);
@@ -1571,9 +1574,36 @@ fn switch_row(
     title: String,
     desc: String,
     on: bool,
+    interactive: bool,
     toggle: fn(&mut State),
     p: &Palette,
 ) -> El {
+    // The on/off pill. When NOT `interactive` (a sub-setting gated by a master toggle that is
+    // currently off), it renders INERT + dimmed: no press handler, so a press can't silently flip
+    // a hidden stored preference with no visible change; not focusable; no pointer cursor. That
+    // reads as "unavailable until the master is on" rather than a live control.
+    let pill = el()
+        .key(format!("{key}-toggle"))
+        .role("switch")
+        .label(title.clone())
+        .padding(space::SM)
+        .radius(radius::SM)
+        .fill(if on { p.primary } else { p.muted })
+        .child(
+            text(if on {
+                t!("settings.on").to_string()
+            } else {
+                t!("settings.off").to_string()
+            })
+            .color(if on { p.bg } else { p.fg }),
+        );
+    let pill = if interactive {
+        pill.focusable(true)
+            .cursor(Cursor::Pointer)
+            .on_press(toggle)
+    } else {
+        pill.opacity(fx::DISABLED)
+    };
     row()
         .key(format!("{key}-row"))
         .center_y()
@@ -1584,7 +1614,7 @@ fn switch_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(space::XXS)
-                .child(text(title.clone()).font(type_::ITEM).color(p.fg))
+                .child(text(title).font(type_::ITEM).color(p.fg))
                 .child(
                     text(desc)
                         .font(type_::CAPTION)
@@ -1592,25 +1622,7 @@ fn switch_row(
                         .wrap(),
                 ),
         )
-        .child(
-            el().key(format!("{key}-toggle"))
-                .role("switch")
-                .label(title)
-                .focusable(true)
-                .padding(space::SM)
-                .radius(radius::SM)
-                .cursor(Cursor::Pointer)
-                .fill(if on { p.primary } else { p.muted })
-                .child(
-                    text(if on {
-                        t!("settings.on").to_string()
-                    } else {
-                        t!("settings.off").to_string()
-                    })
-                    .color(if on { p.bg } else { p.fg }),
-                )
-                .on_press(toggle),
-        )
+        .child(pill)
 }
 
 // ── Keyboard shortcuts ───────────────────────────────────────────────────────
@@ -3207,6 +3219,66 @@ mod tests {
             toggle.label.as_deref(),
             Some("Follow the default output device"),
             "the toggle's accessible label should match settings.followDefault"
+        );
+    }
+
+    /// The Listening-History "Share with servers" sub-toggle is INERT (not focusable, not
+    /// pressable) while the master "Record history" toggle is off, so a press cannot silently flip
+    /// the hidden stored share preference with no visible change; it becomes interactive once
+    /// recording is enabled. Guards the `switch_row` `interactive` gate.
+    #[test]
+    fn the_history_share_subtoggle_is_inert_until_recording_is_enabled() {
+        use super::history::listening_history_card;
+        use crate::State;
+        use rune::{Cx, El, Env, Runtime};
+        let _locale = crate::config::use_test_locale("en");
+        let _cfg = crate::config::use_test_config_dir();
+
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            listening_history_card(s, &p)
+        }
+        let share_toggle = |rt: &mut Runtime<State>| {
+            rt.frame(0.0);
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("history-share-toggle"))
+                .expect("the share sub-toggle renders")
+        };
+
+        // Recording OFF: the share sub-toggle is gated -> inert (not focusable).
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        crate::set_history_enabled(&mut s, false);
+        let mut rt = Runtime::new(
+            s,
+            test_view,
+            (900.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        assert!(
+            !share_toggle(&mut rt).focusable,
+            "with recording off, the share sub-toggle is inert (not focusable), so a press can't \
+             flip the hidden share preference"
+        );
+
+        // Recording ON: the share sub-toggle becomes interactive (focusable).
+        let mut s2 = State::new(soul_player_host::PlayerHandle::offline());
+        crate::set_history_enabled(&mut s2, true);
+        let mut rt2 = Runtime::new(
+            s2,
+            test_view,
+            (900.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        assert!(
+            share_toggle(&mut rt2).focusable,
+            "with recording on, the share sub-toggle is interactive (focusable)"
         );
     }
 

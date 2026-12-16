@@ -305,49 +305,47 @@ fn toolbar(s: &State, p: &Palette) -> El {
             .max_w(SEARCH_W),
         )
         .child(conf_filter_control(s, p))
-        .child(
-            row()
-                .key("metadata-bulk")
-                .center_y()
-                .gap(space::SM)
-                .flex_wrap()
-                .child(action_btn(
-                    "metadata-bulk-selectall",
-                    Some(&icons::CHECK),
-                    t!("metadata.bulk.selectAll").to_string(),
-                    false,
-                    true,
-                    p,
-                    |s: &mut State| {
-                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
-                        s.metadata_mgr.set_group_accepted(&v, true);
-                    },
-                ))
-                .child(action_btn(
-                    "metadata-bulk-high",
-                    Some(&icons::STAR),
-                    t!("metadata.bulk.acceptHigh").to_string(),
-                    false,
-                    true,
-                    p,
-                    |s: &mut State| {
-                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
-                        s.metadata_mgr.accept_high_confidence(&v);
-                    },
-                ))
-                .child(action_btn(
-                    "metadata-bulk-clear",
-                    Some(&icons::X),
-                    t!("metadata.bulk.clear").to_string(),
-                    false,
-                    true,
-                    p,
-                    |s: &mut State| {
-                        let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
-                        s.metadata_mgr.set_group_accepted(&v, false);
-                    },
-                )),
-        )
+        // The three bulk actions are direct toolbar children (not a nested group)
+        // so the toolbar's own flex-wrap wraps them INDIVIDUALLY when they don't
+        // fit: a single nested group stays content-width on its wrapped line and
+        // overflows (a long-label locale like German clipped "Clear" at narrow
+        // widths). On a wide modal they still sit together at the right edge.
+        .child(action_btn(
+            "metadata-bulk-selectall",
+            Some(&icons::CHECK),
+            t!("metadata.bulk.selectAll").to_string(),
+            false,
+            true,
+            p,
+            |s: &mut State| {
+                let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                s.metadata_mgr.set_group_accepted(&v, true);
+            },
+        ))
+        .child(action_btn(
+            "metadata-bulk-high",
+            Some(&icons::STAR),
+            t!("metadata.bulk.acceptHigh").to_string(),
+            false,
+            true,
+            p,
+            |s: &mut State| {
+                let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                s.metadata_mgr.accept_high_confidence(&v);
+            },
+        ))
+        .child(action_btn(
+            "metadata-bulk-clear",
+            Some(&icons::X),
+            t!("metadata.bulk.clear").to_string(),
+            false,
+            true,
+            p,
+            |s: &mut State| {
+                let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+                s.metadata_mgr.set_group_accepted(&v, false);
+            },
+        ))
 }
 
 /// A toolbar/footer action button: an optional leading icon (16pt, 8pt from the

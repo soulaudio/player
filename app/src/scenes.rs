@@ -623,6 +623,38 @@ pub(crate) fn scene_metadata(s: &mut State) {
     // Open one row's expander so the snapshot + a11y sweep cover the extra-field rows.
     s.metadata_mgr.toggle_expanded(303);
 }
+
+/// Fix Tags with nothing to review (a fully-tagged library), so `--snap` + the
+/// a11y sweep cover the empty state (`metadata.empty`).
+pub(crate) fn scene_metadata_empty(s: &mut State) {
+    use soul_player_host::TrackView;
+    use std::sync::Arc;
+    s.library = vec![TrackView {
+        audio_key: 1,
+        title: Some("A Fully Tagged Track".into()),
+        artist: Some(Arc::from("A Tagged Artist")),
+        album: Some(Arc::from("A Tagged Album")),
+        inferred: 0,
+        confidence: 0,
+        ..Default::default()
+    }];
+    s.metadata_mgr.show(&s.library);
+}
+
+/// Fix Tags whose search matches nothing, so `--snap` covers the no-results
+/// state (`metadata.noMatch`), distinct from the nothing-to-review empty state.
+pub(crate) fn scene_metadata_search_empty(s: &mut State) {
+    scene_metadata(s);
+    s.metadata_search = rune::TextEdit::new("zzzz-no-such-track");
+}
+
+/// Fix Tags in German, the longest-label locale we ship, to catch toolbar /
+/// bulk-button / column-header text overflowing in a non-English UI.
+pub(crate) fn scene_metadata_de(s: &mut State) {
+    apply_locale("de");
+    scene_metadata(s);
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

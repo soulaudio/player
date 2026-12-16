@@ -272,6 +272,19 @@ pub(crate) struct MetadataManager {
     /// Track / Disc field rows) is open. Keyed by the stable `audio_key` so an
     /// expansion survives a rebuild that reorders candidates.
     pub(crate) expanded: HashSet<u64>,
+    /// Which tab the modal shows: the scanner-flagged review, or the whole
+    /// library for free-form editing (see [`MetadataMode`]).
+    pub(crate) mode: MetadataMode,
+}
+
+/// The Manager's two tabs: [`Review`](MetadataMode::Review) is the scanner-flagged
+/// accept/reject flow; [`AllTracks`](MetadataMode::AllTracks) is the whole-library
+/// free-form tag editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MetadataMode {
+    #[default]
+    Review,
+    AllTracks,
 }
 
 impl Default for MetadataManager {
@@ -288,6 +301,7 @@ impl Default for MetadataManager {
             open: false,
             conf_filter: ConfFilter::All,
             expanded: HashSet::new(),
+            mode: MetadataMode::Review,
         }
     }
 }
@@ -443,6 +457,12 @@ impl MetadataManager {
     /// so closing is never destructive.
     pub(crate) fn hide(&mut self) {
         self.open = false;
+    }
+
+    /// Switch tabs (Needs review <-> All tracks). Non-destructive: the review
+    /// decisions and any pending manual edits persist across a switch.
+    pub(crate) fn set_mode(&mut self, mode: MetadataMode) {
+        self.mode = mode;
     }
 
     /// Whether `cand` clears the active [`conf_filter`](Self::conf_filter): it
@@ -610,6 +630,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn mode_defaults_to_review_and_switches_stickily() {
+        let mut mgr = MetadataManager::default();
+        assert_eq!(mgr.mode, MetadataMode::Review);
+        mgr.set_mode(MetadataMode::AllTracks);
+        assert_eq!(mgr.mode, MetadataMode::AllTracks);
+        mgr.set_mode(MetadataMode::Review);
+        assert_eq!(mgr.mode, MetadataMode::Review);
+    }
 
     /// The standalone predicate the Library banner reuses: true for an
     /// inferred field or a blank artist/album, false for a fully-tagged track.

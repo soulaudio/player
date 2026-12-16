@@ -117,6 +117,20 @@ metadata.title:
   zh: '修复标签'
   cs: 'Opravit značky'
   ja: 'タグを修正'
+metadata.tab.review:
+  en: 'Needs review'
+  de: 'Zu prüfen'
+  es: 'Para revisar'
+  zh: '待审核'
+  cs: 'Ke kontrole'
+  ja: '要確認'
+metadata.tab.all:
+  en: 'All tracks'
+  de: 'Alle Titel'
+  es: 'Todas las pistas'
+  zh: '全部曲目'
+  cs: 'Všechny skladby'
+  ja: 'すべての曲'
 metadata.summary:
   en: 'Tracks needing metadata: %{count}'
   de: 'Titel ohne Metadaten: %{count}'

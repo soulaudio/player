@@ -7680,6 +7680,7 @@ fn main() -> anyhow::Result<()> {
             ("metadata-zh", scene_metadata_zh),
             ("metadata-cs", scene_metadata_cs),
             ("metadata-ja", scene_metadata_ja),
+            ("metadata-all", scene_metadata_all),
             ("grid", scene_grid),
             ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),

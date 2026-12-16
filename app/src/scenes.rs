@@ -674,6 +674,14 @@ pub(crate) fn scene_metadata_ja(s: &mut State) {
     scene_metadata(s);
 }
 
+/// Fix Tags on the "All tracks" tab (the free-form editor over the whole
+/// library), for `--snap` + the all-locale overflow sweep.
+pub(crate) fn scene_metadata_all(s: &mut State) {
+    scene_metadata(s);
+    s.metadata_mgr
+        .set_mode(crate::metadata_manager::MetadataMode::AllTracks);
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

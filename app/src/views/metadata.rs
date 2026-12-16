@@ -277,6 +277,53 @@ fn header_bar(s: &State, p: &Palette) -> El {
                 .font(type_::CAPTION)
                 .color(p.text_secondary),
         )
+        .child(row().pt(space::SM).child(mode_tabs(s, p)))
+}
+
+/// The two-tab toggle: "Needs review" (the scanner-flagged accept/reject flow)
+/// and "All tracks" (the whole-library free-form editor). Mirrors the confidence
+/// filter's segmented styling.
+fn mode_tabs(s: &State, p: &Palette) -> El {
+    use crate::metadata_manager::MetadataMode;
+    let current = s.metadata_mgr.mode;
+    let seg = |key: &str, label: String, this: MetadataMode| {
+        let base = el()
+            .key(key.to_string())
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .px(space::MD)
+            .py(space::XS)
+            .radius(radius::XS)
+            .center()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.metadata_mgr.set_mode(this));
+        if this == current {
+            base.fill(p.primary)
+                .child(text(label).font(type_::LABEL).color(p.bg))
+        } else {
+            base.hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .child(text(label).font(type_::LABEL).color(p.fg))
+        }
+    };
+    row()
+        .key("metadata-tabs")
+        .center_y()
+        .gap(space::XXS)
+        .fill(p.muted)
+        .radius(radius::SM)
+        .padding(space::XXS)
+        .child(seg(
+            "metadata-tab-review",
+            t!("metadata.tab.review").to_string(),
+            MetadataMode::Review,
+        ))
+        .child(seg(
+            "metadata-tab-all",
+            t!("metadata.tab.all").to_string(),
+            MetadataMode::AllTracks,
+        ))
 }
 
 /// The toolbar: search field, confidence filter, and the bulk actions. The bulk

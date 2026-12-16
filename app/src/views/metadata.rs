@@ -31,7 +31,7 @@ use soul_player_host::{MetaDest, WriteReport};
 use crate::State;
 use crate::metadata_manager::{Candidate, Conf, UiField};
 use crate::theme::Palette;
-use crate::ui::{Viewport, fx, radius, space, type_};
+use crate::ui::{fx, radius, space, type_};
 use crate::views::dialog;
 use crate::views::icons;
 use crate::views::library;
@@ -51,6 +51,17 @@ const PAD: f32 = space::XL;
 /// rows are measured. A comfortable data-row height; an expanded row is taller,
 /// and the list re-measures real heights after first paint.
 const ROW_EST_H: f32 = 48.0;
+
+/// Below this card width the six-column grid is too cramped to read, so each row
+/// stacks (file label on its own line, cells wrapping beneath). A local layout
+/// threshold, like the Library page's wide-columns boundary; the app-wide mobile
+/// breakpoint (`ui::Viewport`) sits well below it, so this already covers it.
+const GRID_MIN_W: f32 = 900.0;
+
+/// The search field's maximum width in the toolbar: longer than the app-wide
+/// browse `SEARCH_MAX_W` (the modal is wide, and search is the primary way to
+/// narrow a long review), but still bounded so it never swallows the whole bar.
+const SEARCH_W: f32 = 560.0;
 
 // Grid column sizing, shared by the header and every file row so the columns
 // line up. The three text columns grow (sharing the flexible width); the
@@ -160,12 +171,12 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
     if !s.metadata_mgr.open {
         return None;
     }
-    // Responsive: fold the grid into stacked rows below the app-wide mobile
-    // breakpoint, read from the card's own measured width (first frame has none,
-    // so assume the roomy desktop grid).
+    // Responsive: stack each row (file label over wrapped cells) once the card
+    // is narrower than the readable-grid threshold, read from the card's own
+    // measured width (the first frame has none, so assume the roomy desktop grid).
     let compact = cx
         .layout_size("metadata-modal-card")
-        .is_some_and(|[w, _]| Viewport::from_width(w).is_mobile());
+        .is_some_and(|[w, _]| w < GRID_MIN_W);
 
     let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
     let rows = build_rows(s, &visible);
@@ -284,12 +295,12 @@ fn toolbar(s: &State, p: &Palette) -> El {
                 p,
                 |s: &mut State| &mut s.metadata_search,
             )
+            // Search fills the left of the bar (so it reads long), which pushes
+            // the filter + bulk group to the right edge; capped so it never
+            // swallows the whole toolbar on a very wide modal.
             .grow(1.0)
-            .max_w(library::SEARCH_MAX_W),
+            .max_w(SEARCH_W),
         )
-        // A flexible spacer so the filter + bulk actions group sits at the right
-        // edge, with the search anchored left (the standard toolbar split).
-        .child(el().key("metadata-toolbar-spacer").grow(1.0).min_w(0.0))
         .child(conf_filter_control(s, p))
         .child(
             row()
@@ -850,35 +861,35 @@ fn footer(s: &State, p: &Palette) -> El {
     if let Some(report) = &s.metadata_mgr.last_report {
         footer = footer.child(result_panel(p, report));
     }
-    footer.child(
-        row()
-            .key("metadata-footer-actions")
-            .center_y()
-            .gap(space::LG)
-            .flex_wrap()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(space::XS)
-                    .child(dest_control(p, dest))
-                    .child(
-                        text(dest_hint(dest))
-                            .font(type_::CAPTION)
-                            .color(p.text_secondary)
-                            .wrap(),
-                    ),
-            )
-            .child(action_btn(
-                "metadata-apply",
-                Some(&icons::CHECK),
-                apply_label,
-                true,
-                apply_enabled,
-                p,
-                crate::request_metadata_apply,
-            )),
-    )
+    // The destination picker sizes to its three segments (a flexible spacer
+    // pushes Apply to the right edge), rather than stretching the segmented bar
+    // across the whole footer; the hint sits on its own line below.
+    footer
+        .child(
+            row()
+                .key("metadata-footer-actions")
+                .center_y()
+                .gap(space::LG)
+                .flex_wrap()
+                .child(dest_control(p, dest))
+                .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0))
+                .child(action_btn(
+                    "metadata-apply",
+                    Some(&icons::CHECK),
+                    apply_label,
+                    true,
+                    apply_enabled,
+                    p,
+                    crate::request_metadata_apply,
+                )),
+        )
+        .child(
+            text(dest_hint(dest))
+                .key("metadata-dest-hint")
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .wrap(),
+        )
 }
 
 /// The write-destination picker: a themed segmented control over the three

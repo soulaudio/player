@@ -896,6 +896,18 @@ fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &T
 fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
     let cell_key = format!("meta-edit-{key}-{}", field_slug(field));
     if s.metadata_mgr.editing == Some((key, field)) {
+        let mut input = rune::text_input(&s.metadata_edit_buf, type_::ITEM)
+            .key(format!("{cell_key}-input"))
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .color(p.fg)
+            .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
+            .on_submit(|s: &mut State, _tx| commit_meta_edit(s));
+        if field.is_multi_value() {
+            // Hint the separator convention when editing an empty multi-value cell.
+            input = input.placeholder(t!("metadata.multiHint").to_string(), p.text_secondary);
+        }
         return row()
             .key(format!("{cell_key}-box"))
             .grow(1.0)
@@ -904,16 +916,7 @@ fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackV
             .py(space::XXS)
             .radius(radius::XS)
             .fill(p.muted)
-            .child(
-                rune::text_input(&s.metadata_edit_buf, type_::ITEM)
-                    .key(format!("{cell_key}-input"))
-                    .single_line()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .color(p.fg)
-                    .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
-                    .on_submit(|s: &mut State, _tx| commit_meta_edit(s)),
-            );
+            .child(input);
     }
     let manual = s.metadata_mgr.manual_value(key, field);
     let value = manual
@@ -1954,6 +1957,45 @@ mod tests {
         assert!(
             c.len() < a.len(),
             "the High filter drops the Low-confidence row"
+        );
+    }
+
+    /// e2e: clicking an All-tracks cell starts editing it, and committing a
+    /// messy multi-artist value writes the NORMALIZED form (dedup + canonical
+    /// "; ") to the pending batch - the whole inline-edit path end to end.
+    #[test]
+    fn editing_a_cell_through_the_ui_commits_a_normalized_value() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // Click the artist cell: editing begins for exactly (track 1, Artist).
+        click(&mut rt, "meta-edit-1-artist");
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Artist)),
+            "clicking the artist cell starts editing it"
+        );
+        // Type two artists with duplicate + messy spacing, then commit (Enter).
+        rt.state.metadata_edit_buf = rune::TextEdit::new("Artist A;Artist A; Artist B");
+        commit_meta_edit(&mut rt.state);
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Artist),
+            Some("Artist A; Artist B"),
+            "the committed value is normalized (dedup + canonical separator)"
+        );
+        assert!(
+            rt.state.metadata_mgr.has_pending_edits(),
+            "the normalized edit is pending for Apply"
         );
     }
 

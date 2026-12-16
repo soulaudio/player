@@ -334,6 +334,13 @@ metadata.none:
   zh: '（无）'
   cs: '(žádná)'
   ja: '(なし)'
+metadata.multiHint:
+  en: 'Separate several with ;'
+  de: 'Mehrere mit ; trennen'
+  es: 'Separa varios con ;'
+  zh: '用 ; 分隔多个'
+  cs: 'Více oddělte pomocí ;'
+  ja: '複数は ; で区切ります'
 metadata.confHigh:
   en: 'High'
   de: 'Hoch'

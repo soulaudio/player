@@ -414,11 +414,27 @@ fn header_bar(s: &State, p: &Palette) -> El {
 fn mode_tabs(s: &State, p: &Palette) -> El {
     use crate::metadata_manager::MetadataMode;
     let current = s.metadata_mgr.mode;
-    let seg = |key: &str, label: String, this: MetadataMode| {
+    let seg = |key: &str, label: String, this: MetadataMode, badge: bool| {
+        let fg = if this == current { p.bg } else { p.fg };
+        // The tab's label, with a small presence dot when `badge` (the review tab
+        // carries one while anything still needs review).
+        let mut content = row()
+            .center_y()
+            .gap(space::XS)
+            .child(text(label.clone()).font(type_::LABEL).color(fg));
+        if badge {
+            content = content.child(
+                el().key(format!("{key}-badge"))
+                    .w(6.0)
+                    .h(6.0)
+                    .radius(radius::FULL)
+                    .fill(if this == current { p.bg } else { p.accent }),
+            );
+        }
         let base = el()
             .key(key.to_string())
             .role("button")
-            .label(label.clone())
+            .label(label)
             .focusable(true)
             .px(space::MD)
             .py(space::XS)
@@ -427,14 +443,14 @@ fn mode_tabs(s: &State, p: &Palette) -> El {
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State| s.metadata_mgr.set_mode(this));
         if this == current {
-            base.fill(p.primary)
-                .child(text(label).font(type_::LABEL).color(p.bg))
+            base.fill(p.primary).child(content)
         } else {
             base.hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
-                .child(text(label).font(type_::LABEL).color(p.fg))
+                .child(content)
         }
     };
+    let needs_review = s.needs_review_count() > 0;
     row()
         .key("metadata-tabs")
         .center_y()
@@ -446,11 +462,13 @@ fn mode_tabs(s: &State, p: &Palette) -> El {
             "metadata-tab-review",
             t!("metadata.tab.review").to_string(),
             MetadataMode::Review,
+            needs_review,
         ))
         .child(seg(
             "metadata-tab-all",
             t!("metadata.tab.all").to_string(),
             MetadataMode::AllTracks,
+            false,
         ))
 }
 

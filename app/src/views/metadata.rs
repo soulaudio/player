@@ -660,6 +660,7 @@ fn grid_header(p: &Palette) -> El {
 /// deferred to a later pass.
 fn all_tracks_rows(s: &State, query: &str) -> Vec<MetaRow> {
     let q = query.trim().to_lowercase();
+    let unknown = || t!("library.unknown").to_string();
     let matches = |t: &TrackView| {
         if q.is_empty() {
             return true;
@@ -667,15 +668,69 @@ fn all_tracks_rows(s: &State, query: &str) -> Vec<MetaRow> {
         let hit = |o: Option<&str>| o.is_some_and(|x| x.to_lowercase().contains(&q));
         hit(t.title.as_deref()) || hit(t.artist.as_deref()) || hit(t.album.as_deref())
     };
-    s.library
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| matches(t))
-        .map(|(idx, t)| MetaRow::File {
-            idx,
-            audio_key: t.audio_key,
-        })
-        .collect()
+    // Group the (filtered) library by album, keeping first-seen order, so the tab
+    // mirrors the Review grid's album grouping. The group's indices are LIBRARY
+    // indices (an editable album header rewrites all of them).
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, t) in s.library.iter().enumerate() {
+        if !matches(t) {
+            continue;
+        }
+        let album = t
+            .album
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map_or_else(unknown, str::to_string);
+        if !groups.contains_key(&album) {
+            order.push(album.clone());
+        }
+        groups.entry(album).or_default().push(idx);
+    }
+    let mut rows = Vec::new();
+    for album in order {
+        let indices = groups.remove(&album).unwrap_or_default();
+        rows.push(MetaRow::Group {
+            label: album,
+            indices: Rc::from(indices.as_slice()),
+        });
+        for idx in indices {
+            rows.push(MetaRow::File {
+                idx,
+                audio_key: s.library[idx].audio_key,
+            });
+        }
+    }
+    rows
+}
+
+/// (All tracks) a plain album group header: the album name and a file count.
+/// (A bulk album rename is the bulk bar's "Album" button over a selection.)
+fn all_tracks_group_header(p: &Palette, label: String, n: usize, i: usize) -> El {
+    row()
+        .key(format!("meta-group-{i}"))
+        .center_y()
+        .gap(space::SM)
+        .min_w(0.0)
+        .pt(space::MD)
+        .pb(space::XXS)
+        .child(
+            text(label)
+                .font(type_::ITEM_STRONG)
+                .color(p.fg)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(if n == 1 {
+                t!("metadata.group.fileOne").to_string()
+            } else {
+                t!("metadata.group.count", count => n).to_string()
+            })
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .grow(1.0),
+        )
 }
 
 /// (All tracks) one library track's row: a stable identity label (its current
@@ -881,9 +936,17 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) 
                 MetaRow::File { audio_key, .. } => Cow::Owned(format!("meta-file-{audio_key}")),
             },
             move |s: &State, i: usize| match &build[i] {
-                MetaRow::Group { label, indices } => {
-                    group_header(&pal, label.clone(), indices.clone(), i)
-                }
+                MetaRow::Group { label, indices } => match s.metadata_mgr.mode {
+                    crate::metadata_manager::MetadataMode::Review => {
+                        group_header(&pal, label.clone(), indices.clone(), i)
+                    }
+                    // All-tracks groups are a plain album header + count: the
+                    // Review accept-all/clear act on candidate indices, which these
+                    // library-index groups are not.
+                    crate::metadata_manager::MetadataMode::AllTracks => {
+                        all_tracks_group_header(&pal, label.clone(), indices.len(), i)
+                    }
+                },
                 MetaRow::File { idx, audio_key } => match s.metadata_mgr.mode {
                     crate::metadata_manager::MetadataMode::Review => {
                         match s.metadata_mgr.candidates.get(*idx) {

@@ -329,22 +329,16 @@ fn metadata_button(s: &State, p: &Palette) -> El {
     let mut inner = row()
         .center_y()
         .gap(space::XXS)
-        .child(icon(&icons::PENCIL, 16.0).color(p.text_secondary));
+        .child(icon(&icons::DISC, 16.0).color(p.text_secondary));
     if count > 0 {
-        let label = if count > 99 {
-            "99+".to_string()
-        } else {
-            count.to_string()
-        };
+        // A small presence dot, no number: the badge just means "there's
+        // something to review"; the exact count lives in the Manager's summary.
         inner = inner.child(
             el().key("sidebar-metadata-badge")
-                .min_w(16.0)
-                .h(16.0)
-                .px(space::XXS)
+                .w(7.0)
+                .h(7.0)
                 .radius(radius::FULL)
-                .fill(p.accent)
-                .center()
-                .child(text(label).font(type_::CAPTION).color(p.bg)),
+                .fill(p.accent),
         );
     }
     el().key("sidebar-metadata")

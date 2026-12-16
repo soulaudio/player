@@ -79,9 +79,57 @@ const GROW_ALBUM: f32 = 2.0;
 /// One flat entry in the virtualized review grid: a folder/album group header,
 /// or a file row. A group header carries the (visible) candidate indices it
 /// spans, so its accept-all / clear acts on that group alone.
-enum MetaRow {
+pub(crate) enum MetaRow {
     Group { label: String, indices: Rc<[usize]> },
     File { idx: usize, audio_key: u64 },
+}
+
+/// A memo of the flattened row structure, so the modal does not re-group the
+/// whole library (an album `String` allocated per track) every frame while it is
+/// open. The row *structure* depends only on the mode, the library fingerprint,
+/// the search query, and the confidence filter (not on which cell is being
+/// edited / selected / expanded, which `grid_version` handles per visible row);
+/// keyed on a hash of exactly those, it rebuilds only when one changes.
+pub(crate) struct MetaRowsCache {
+    key: u64,
+    rows: Rc<[MetaRow]>,
+}
+
+/// Hash the inputs that determine the flattened row structure.
+fn metadata_rows_key(s: &State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (s.metadata_mgr.mode as u8).hash(&mut h);
+    s.library_fingerprint().hash(&mut h);
+    s.metadata_search.text.hash(&mut h);
+    (s.metadata_mgr.conf_filter as u8).hash(&mut h);
+    h.finish()
+}
+
+/// The flattened rows for the current view, memoized in [`State`] by
+/// [`metadata_rows_key`]: a cache hit clones an `Rc` (no work); a miss rebuilds
+/// via [`build_rows`] / [`all_tracks_rows`] and stores the result.
+fn cached_rows(s: &State) -> Rc<[MetaRow]> {
+    use crate::metadata_manager::MetadataMode;
+    let key = metadata_rows_key(s);
+    if let Some(c) = s.metadata_rows_cache.borrow().as_ref()
+        && c.key == key
+    {
+        return c.rows.clone();
+    }
+    let rows: Vec<MetaRow> = match s.metadata_mgr.mode {
+        MetadataMode::Review => {
+            let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+            build_rows(s, &visible)
+        }
+        MetadataMode::AllTracks => all_tracks_rows(s, &s.metadata_search.text),
+    };
+    let rows: Rc<[MetaRow]> = rows.into();
+    *s.metadata_rows_cache.borrow_mut() = Some(MetaRowsCache {
+        key,
+        rows: rows.clone(),
+    });
+    rows
 }
 
 /// Flatten the filtered review session into grouped rows: the `visible`
@@ -178,15 +226,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
         .layout_size("metadata-modal-card")
         .is_some_and(|[w, _]| w < GRID_MIN_W);
 
-    let rows = match s.metadata_mgr.mode {
-        crate::metadata_manager::MetadataMode::Review => {
-            let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
-            build_rows(s, &visible)
-        }
-        crate::metadata_manager::MetadataMode::AllTracks => {
-            all_tracks_rows(s, &s.metadata_search.text)
-        }
-    };
+    let rows = cached_rows(s);
 
     // Size the card to its content up to a cap, so a short review reads as a
     // compact centered dialogue (not a full-height panel with an empty middle)
@@ -913,7 +953,7 @@ fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackV
 /// The scrollable, virtualized grid body (or its empty state). `body_h` is the
 /// explicit height the caller sized for the list (content-capped), so the card
 /// fits its content rather than always filling the window.
-fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) -> El {
+fn body(s: &State, p: &Palette, rows: Rc<[MetaRow]>, compact: bool, body_h: f32) -> El {
     if rows.is_empty() {
         use crate::metadata_manager::MetadataMode;
         let msg = match s.metadata_mgr.mode {
@@ -935,9 +975,8 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) 
     }
     let pal = *p;
     let count = rows.len();
-    let rows_rc: Rc<[MetaRow]> = rows.into();
-    let key_rows = rows_rc.clone();
-    let build = rows_rc;
+    let key_rows = rows.clone();
+    let build = rows;
     let list = col()
         .key("metadata-rows")
         .role("list")
@@ -1885,6 +1924,36 @@ mod tests {
         assert!(
             rt.find("meta-file-2").is_none(),
             "the Low row is filtered out"
+        );
+    }
+
+    /// The row-structure memo reuses its `Rc` for identical inputs and rebuilds
+    /// when a keyed input (here the confidence filter) changes, so the open modal
+    /// does not re-group the library every frame, yet never serves stale rows.
+    #[test]
+    fn row_structure_is_memoized_and_invalidates_on_filter_change() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "High One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Low Two", "Album X", field_bits::TITLE, 1 << shift),
+        ]);
+        let a = cached_rows(&s);
+        let b = cached_rows(&s);
+        assert!(
+            Rc::ptr_eq(&a, &b),
+            "identical inputs reuse the cached rows (no rebuild)"
+        );
+        // Narrowing the confidence filter changes the row set -> the key changes.
+        s.metadata_mgr.conf_filter = crate::metadata_manager::ConfFilter::High;
+        let c = cached_rows(&s);
+        assert!(
+            !Rc::ptr_eq(&a, &c),
+            "a confidence-filter change rebuilds the rows"
+        );
+        assert!(
+            c.len() < a.len(),
+            "the High filter drops the Low-confidence row"
         );
     }
 

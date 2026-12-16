@@ -956,6 +956,11 @@ struct State {
     /// library change. The apply-generation is folded into the fingerprint, so an
     /// Apply re-counts.
     needs_review_count_cache: std::cell::RefCell<Option<(u64, usize)>>,
+    /// The Metadata Manager's flattened row structure, memoized so the open modal
+    /// does not re-group the whole library (an album `String` per track) every
+    /// frame. Keyed by mode + library fingerprint + query + confidence filter; see
+    /// [`crate::views::metadata::MetaRowsCache`].
+    metadata_rows_cache: std::cell::RefCell<Option<crate::views::metadata::MetaRowsCache>>,
     /// The Artists grid's visible-artist indices, memoized by (library fingerprint,
     /// lowercased query). Same per-frame `to_lowercase`-per-artist cost the Albums
     /// grid had; recomputed only when the library or the query changes.
@@ -1967,6 +1972,7 @@ impl State {
             visible_albums_cache: std::cell::RefCell::new(None),
             album_genre_set_cache: std::cell::RefCell::new(None),
             needs_review_count_cache: std::cell::RefCell::new(None),
+            metadata_rows_cache: std::cell::RefCell::new(None),
             visible_artists_cache: std::cell::RefCell::new(None),
             visible_genres_cache: std::cell::RefCell::new(None),
             resolved_playlist_cache: std::cell::RefCell::new(None),

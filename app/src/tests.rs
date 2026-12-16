@@ -2483,6 +2483,42 @@ fn app_layout_contains_itself_in_every_locale() {
     );
 }
 
+/// The Fix Tags modal must not overflow horizontally in ANY locale, at a wide
+/// desktop width and a narrow (mobile) one. German (the longest-label locale)
+/// clipped the "Clear" bulk button off the modal's right edge at narrow widths
+/// until the toolbar buttons were flattened to wrap individually; the desktop
+/// `app_layout_contains_itself_in_every_locale` sweep never caught it because
+/// the buttons fit at 900px+. Guards that regression across every locale.
+#[test]
+fn metadata_modal_fits_in_every_locale() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let viewports = [(1100.0_f32, 760.0_f32), (440.0, 820.0)];
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            let mut s = populated_state();
+            scene_metadata(&mut s);
+            apply_locale(loc);
+            let mut rt = Runtime::new(s, view, viewport, env);
+            rt.frame(0.0);
+            for bad in horizontal_overflows(&rt, viewport.0) {
+                failures.push(format!("[{loc}@{}] {bad}", viewport.0));
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(
+        failures.is_empty(),
+        "{} Fix Tags overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// The Task 11 completeness-plus-overflow safety net for the Playlists
 /// feature: the same contain-itself invariant
 /// `app_layout_contains_itself_in_every_locale` checks, but for the two

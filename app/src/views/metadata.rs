@@ -833,10 +833,13 @@ fn labelled_field_row(p: &Palette, ci: usize, audio_key: u64, field: UiField, c:
         .gap(space::MD)
         .min_w(0.0)
         .child(
+            // A floor, not a fixed width: short labels align in a column, but a
+            // long label (e.g. the Japanese "Album Artist", wider than the fixed
+            // box) grows its own cell instead of overflowing into the value.
             text(field_label(field))
                 .font(type_::CAPTION)
                 .color(p.text_secondary)
-                .w(space::XXL * 3.0),
+                .min_w(space::XXL * 3.0),
         )
         .child(field_cell(p, ci, audio_key, field, c, true))
 }

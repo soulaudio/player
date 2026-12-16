@@ -655,6 +655,25 @@ pub(crate) fn scene_metadata_de(s: &mut State) {
     scene_metadata(s);
 }
 
+/// Fix Tags in Spanish, Chinese, Czech, Japanese: the remaining shipped locales,
+/// so `--snap` can confirm each renders (CJK glyphs included) without overflow.
+pub(crate) fn scene_metadata_es(s: &mut State) {
+    apply_locale("es");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_zh(s: &mut State) {
+    apply_locale("zh");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_cs(s: &mut State) {
+    apply_locale("cs");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_ja(s: &mut State) {
+    apply_locale("ja");
+    scene_metadata(s);
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

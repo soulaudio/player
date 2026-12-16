@@ -7623,6 +7623,7 @@ fn main() -> anyhow::Result<()> {
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),
+            ("settings-music-review", scene_settings_music_review),
             ("settings-keyboard", scene_settings_keyboard),
             ("settings-audio", scene_settings_audio),
             ("settings-audio-eq", scene_settings_audio_eq),

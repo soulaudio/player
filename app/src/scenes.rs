@@ -310,6 +310,25 @@ pub(crate) fn scene_toasts(s: &mut State) {
     s.tray_hint_pending = true;
     s.update.supported = true;
     s.update.status = updater::UpdateStatus::Available(scene_update_found());
+    // Two tracks needing review so the universal "N tracks need metadata" toast
+    // joins the stack (its gates: no scan, Manager closed, not dismissed).
+    s.library = vec![
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+    ];
+}
+
+/// Music Data with tracks needing review, so `--snap` + the a11y sweep cover the
+/// "N tracks need metadata" warning card and its "Review" button at the top of
+/// the pane (the actionable in-settings surface for the Metadata Manager).
+pub(crate) fn scene_settings_music_review(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.library = vec![
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+    ];
 }
 /// German settings scenes: the longest-label locale we ship, for catching text
 /// overflow in `--snap`. `apply_locale` (not `set_locale_pref`) so the snapshot
@@ -521,29 +540,34 @@ pub(crate) fn scene_metadata(s: &mut State) {
     // `2 * trailing_zeros(bit)` (see `metadata_manager::Conf`). Take the field
     // bit itself so the slot can never be mismatched.
     let cf = |bit: u16, level: u16| level << (2 * bit.trailing_zeros());
+    // Long, abstract names (never real, per the fixture rule) so `--snap` exercises
+    // cell truncation/overflow the way a real library's long titles do, not the
+    // artificially short "Track One" placeholders a layout bug can hide behind.
+    let long_album = "The Extended Remastered Anniversary Collection, Volume One (Deluxe)";
+    let long_artist = "Artist One and the Rather Long-Named Orchestral Ensemble";
     s.library = vec![
         // Album One: title + track inferred, so each row carries the expander.
         mk(
             201,
-            "Track One",
-            Some("Artist One"),
-            Some("Album One"),
+            "A Deliberately Long Track Title That Should Test Horizontal Cell Overflow",
+            Some(long_artist),
+            Some(long_album),
             fb::TITLE | fb::TRACK,
             cf(fb::TITLE, 3) | cf(fb::TRACK, 3),
         ),
         mk(
             202,
-            "Track Two",
-            Some("Artist One"),
-            Some("Album One"),
+            "Second Movement (Alternate Take, Previously Unreleased Bonus Version)",
+            Some(long_artist),
+            Some(long_album),
             fb::TITLE | fb::TRACK,
             cf(fb::TITLE, 3) | cf(fb::TRACK, 2),
         ),
         mk(
             203,
-            "Track Three",
-            Some("Artist One"),
-            Some("Album One"),
+            "Third",
+            Some(long_artist),
+            Some(long_album),
             fb::TITLE | fb::TRACK,
             cf(fb::TITLE, 2) | cf(fb::TRACK, 3),
         ),
@@ -551,26 +575,28 @@ pub(crate) fn scene_metadata(s: &mut State) {
         mk(
             301,
             "Track Four",
-            Some("Artist Two"),
-            Some("Album Two"),
+            Some("Artist Two With a Fairly Long Compilation-Credit Name"),
+            Some("Compilation Two: Songs Collected From Various Long-Named Sessions"),
             fb::TITLE | fb::ARTIST,
             cf(fb::TITLE, 3) | cf(fb::ARTIST, 2),
         ),
         mk(
             302,
             "Track Five",
-            Some("Artist Three"),
-            Some("Album Two"),
+            Some("Artist Three and Assorted Collaborators"),
+            Some("Compilation Two: Songs Collected From Various Long-Named Sessions"),
             fb::TITLE | fb::ARTIST,
             cf(fb::TITLE, 2) | cf(fb::ARTIST, 1),
         ),
         // A richly-inferred row (expanded below) exercising the extra-field rows.
         TrackView {
             audio_key: 303,
-            title: Some("Track Six".into()),
+            title: Some("Track Six With a Full Set of Extra Inferred Fields Below".into()),
             artist: Some(Arc::from("Artist Four")),
-            album: Some(Arc::from("Album Two")),
-            album_artist: Some(Arc::from("Album Artist Two")),
+            album: Some(Arc::from(
+                "Compilation Two: Songs Collected From Various Long-Named Sessions",
+            )),
+            album_artist: Some(Arc::from("A Long Album-Artist Credit Spanning Many Words")),
             disc_no: 1,
             original_date: 1987 << 9,
             inferred: fb::TITLE | fb::ARTIST | fb::YEAR | fb::ALBUM_ARTIST | fb::DISC,

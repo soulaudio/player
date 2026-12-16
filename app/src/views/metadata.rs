@@ -638,7 +638,11 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
             .py(space::SM)
             .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
             .child(
+                // Top-align so the checkbox and confidence chip sit by the first
+                // line of a multi-line wrapped file name, instead of the chip's
+                // pill stretching to the full wrapped height (cross-axis stretch).
                 row()
+                    .items_start()
                     .gap(space::MD)
                     .min_w(0.0)
                     .child(check)
@@ -770,12 +774,22 @@ fn field_cell(
                 (Color::TRANSPARENT, p.text_secondary)
             };
             // Accepted cells carry a leading check (this value will be written);
-            // rejected cells show the plain, greyed value.
-            let mut inner = row().center_y().gap(space::XS).min_w(0.0);
+            // rejected cells show the plain, greyed value. `grow(1)`+`min_w(0)` on
+            // BOTH the inner row and the text so a long value truncates within the
+            // column instead of bleeding across the Artist/Album cells (the File
+            // label, a direct grow+min_w+truncate text, already does this).
+            let mut inner = row().center_y().gap(space::XS).min_w(0.0).grow(1.0);
             if g.accepted {
                 inner = inner.child(icon(&icons::CHECK, 12.0).color(p.primary));
             }
-            inner = inner.child(text(value.clone()).font(type_::ITEM).color(fg).truncate());
+            inner = inner.child(
+                text(value.clone())
+                    .font(type_::ITEM)
+                    .color(fg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
             el().key(key)
                 .role("button")
                 .label(format!("{}: {}", field_label(field), value))

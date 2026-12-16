@@ -232,10 +232,12 @@ fn active_toasts(s: &State) -> Vec<Toast> {
 
     // Tracks that still need metadata review: a universal nudge (any route, not just
     // the Library banner) with a one-press "Review" that opens the Manager. Held back
-    // while the Manager is already open (you are reviewing) and right after an Apply
-    // (the Applied toast above owns that moment); dismissed for the session otherwise.
+    // while a scan is running (the count churns as the library fills, so wait for the
+    // final number), while the Manager is already open (you are reviewing), and right
+    // after an Apply (the Applied toast above owns that moment); dismissed otherwise.
     let pending = needs_metadata_count(&s.library);
     if pending > 0
+        && s.scan_progress.is_none()
         && !s.metadata_pending_toast_dismissed
         && !s.metadata_mgr.open
         && s.metadata_mgr.apply_notice.is_none()
@@ -479,6 +481,17 @@ mod tests {
             "hidden while the Manager is open"
         );
         s.metadata_mgr.open = false;
+        // Held back while a scan is running (the count is still churning).
+        s.scan_progress = Some(soul_player_host::ScanProgress {
+            phase: soul_player_host::ScanPhase::Extracting,
+            done: 10,
+            total: 100,
+        });
+        assert!(
+            !ids(&s).contains(&ToastId::MetadataPending),
+            "hidden while a scan is in progress"
+        );
+        s.scan_progress = None;
         s.metadata_mgr.apply_notice = Some(ApplyNotice::Applied {
             applied: 1,
             failed: 0,

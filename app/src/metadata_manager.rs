@@ -87,6 +87,7 @@ pub(crate) enum UiField {
     Year,
     Track,
     Disc,
+    Genre,
 }
 
 impl UiField {
@@ -108,12 +109,15 @@ impl UiField {
     pub(crate) const PRIMARY: [UiField; 3] = [UiField::Title, UiField::Artist, UiField::Album];
 
     /// The rarer fields shown behind a candidate's per-row expander rather than
-    /// as always-on columns.
-    pub(crate) const EXTRA: [UiField; 4] = [
+    /// as always-on columns (also the extra editable fields in All-tracks). Genre
+    /// is editable here but not in [`ALL`](Self::ALL): it has no path-inference
+    /// provenance, so it never appears as a review guess, only a manual edit.
+    pub(crate) const EXTRA: [UiField; 5] = [
         UiField::AlbumArtist,
         UiField::Year,
         UiField::Track,
         UiField::Disc,
+        UiField::Genre,
     ];
 
     /// This field's bit in [`TrackView::inferred`] / [`TrackView::confidence`].
@@ -126,6 +130,7 @@ impl UiField {
             UiField::Year => field_bits::YEAR,
             UiField::Track => field_bits::TRACK,
             UiField::Disc => field_bits::DISC,
+            UiField::Genre => field_bits::GENRE,
         }
     }
 
@@ -140,6 +145,7 @@ impl UiField {
             UiField::Year => MetaField::Year,
             UiField::Track => MetaField::Track,
             UiField::Disc => MetaField::Disc,
+            UiField::Genre => MetaField::Genre,
         }
     }
 
@@ -155,6 +161,7 @@ impl UiField {
             MetaField::Year => UiField::Year,
             MetaField::Track => UiField::Track,
             MetaField::Disc => UiField::Disc,
+            MetaField::Genre => UiField::Genre,
         }
     }
 
@@ -179,6 +186,7 @@ impl UiField {
             }
             UiField::Track => (track.track_no != 0).then(|| track.track_no.to_string()),
             UiField::Disc => (track.disc_no != 0).then(|| track.disc_no.to_string()),
+            UiField::Genre => track.genre.as_deref().map(str::to_string),
         }
     }
 }

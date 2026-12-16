@@ -554,6 +554,8 @@ pub mod field_bits {
     pub const TRACK: u16 = 1 << 5;
     /// The DISC-number field bit.
     pub const DISC: u16 = 1 << 6;
+    /// The GENRE field bit.
+    pub const GENRE: u16 = 1 << 7;
 }
 
 /// A library track as sent to the UI (no path, no cover bytes).

@@ -1658,6 +1658,7 @@ fn field_label(f: UiField) -> String {
         UiField::Year => t!("metadata.field.year"),
         UiField::Track => t!("metadata.field.track"),
         UiField::Disc => t!("metadata.field.disc"),
+        UiField::Genre => t!("metadata.field.genre"),
     }
     .to_string()
 }
@@ -1672,6 +1673,7 @@ fn field_slug(f: UiField) -> &'static str {
         UiField::Year => "year",
         UiField::Track => "track",
         UiField::Disc => "disc",
+        UiField::Genre => "genre",
     }
 }
 

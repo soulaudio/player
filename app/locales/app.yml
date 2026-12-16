@@ -404,6 +404,13 @@ metadata.field.disc:
   zh: '碟片'
   cs: 'Disk'
   ja: 'ディスク'
+metadata.field.genre:
+  en: 'Genre'
+  de: 'Genre'
+  es: 'Género'
+  zh: '流派'
+  cs: 'Žánr'
+  ja: 'ジャンル'
 metadata.applying:
   en: 'Applying…'
   de: 'Wird angewendet…'

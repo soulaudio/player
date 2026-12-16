@@ -60,6 +60,8 @@ pub enum MetaField {
     Track,
     /// Disc number.
     Disc,
+    /// Genre.
+    Genre,
 }
 
 impl MetaField {
@@ -75,6 +77,7 @@ impl MetaField {
             MetaField::Year => "year",
             MetaField::Track => "track",
             MetaField::Disc => "disc",
+            MetaField::Genre => "genre",
         }
     }
 
@@ -91,6 +94,7 @@ impl MetaField {
             "year" => MetaField::Year,
             "track" => MetaField::Track,
             "disc" => MetaField::Disc,
+            "genre" => MetaField::Genre,
             _ => return None,
         })
     }
@@ -324,7 +328,29 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                     view.disc_no = n;
                 }
             }
+            MetaField::Genre => view.genre = Some(Arc::from(value.as_str())),
         }
+        // A user-set field is no longer path-inferred: clear its provenance bit so
+        // the Metadata Manager stops flagging the track for review once the edit is
+        // applied (an overlay override otherwise leaves `inferred` untouched, and
+        // the track would keep showing up in "Needs review").
+        view.inferred &= !meta_field_bit(*field);
+    }
+}
+
+/// The [`field_bits`] bit for a [`MetaField`], so an applied override can clear the
+/// field's path-inference provenance.
+fn meta_field_bit(field: MetaField) -> u16 {
+    use crate::types::field_bits;
+    match field {
+        MetaField::Title => field_bits::TITLE,
+        MetaField::Artist => field_bits::ARTIST,
+        MetaField::Album => field_bits::ALBUM,
+        MetaField::AlbumArtist => field_bits::ALBUM_ARTIST,
+        MetaField::Year => field_bits::YEAR,
+        MetaField::Track => field_bits::TRACK,
+        MetaField::Disc => field_bits::DISC,
+        MetaField::Genre => field_bits::GENRE,
     }
 }
 
@@ -495,6 +521,7 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
             MetaField::Year => ItemKey::RecordingDate,
             MetaField::Track => ItemKey::TrackNumber,
             MetaField::Disc => ItemKey::DiscNumber,
+            MetaField::Genre => ItemKey::Genre,
         };
         match value {
             None => ops.push(TagOp::Remove(key)),
@@ -587,6 +614,7 @@ fn field_reads_back(tags: &soul_audio_tags::Tags, field: MetaField, want: Option
             None => tags.disc.is_none(),
             Some(w) => tags.disc.is_some() && tags.disc == w.trim().parse::<u32>().ok(),
         },
+        MetaField::Genre => tags.genre.as_deref() == want,
     }
 }
 
@@ -720,6 +748,30 @@ impl Drop for TempGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_overrides_clears_the_inferred_bit_and_sets_genre() {
+        use crate::types::field_bits;
+        let mut view = TrackView {
+            audio_key: 1,
+            title: Some("Inferred Title".into()),
+            inferred: field_bits::TITLE | field_bits::ARTIST,
+            ..Default::default()
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert(MetaField::Title, "User Title".to_string());
+        overrides.insert(MetaField::Genre, "Jazz".to_string());
+        apply_overrides(&mut view, &overrides);
+        assert_eq!(view.title.as_deref(), Some("User Title"));
+        assert_eq!(view.genre.as_deref(), Some("Jazz"), "genre is written");
+        // The overridden title's inference provenance is cleared (the user set it),
+        // so the Manager stops flagging it; the still-inferred artist bit remains.
+        assert_eq!(
+            view.inferred,
+            field_bits::ARTIST,
+            "only the overridden field's inferred bit clears"
+        );
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sas_meta_{}_{name}", std::process::id()));

@@ -303,6 +303,13 @@ pub(crate) fn needs_metadata(view: &TrackView) -> bool {
     view.inferred != 0 || view.artist.is_none() || view.album.is_none()
 }
 
+/// Count of tracks in `library` flagged for review, by the exact [`needs_metadata`]
+/// rule. Shared by the Tracks banner, the universal "needs review" toast, and the
+/// Settings -> Music Data warning so all three surfaces report one number.
+pub(crate) fn needs_metadata_count(library: &[TrackView]) -> usize {
+    library.iter().filter(|t| needs_metadata(t)).count()
+}
+
 /// A human-readable identity for a review row, built from whichever Tier-1
 /// fields `track` actually has: `"Artist - Album - Title"`, degrading
 /// gracefully as fields are missing, down to a bare `"Untitled"` for a track

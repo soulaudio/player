@@ -986,6 +986,11 @@ struct State {
     /// navigation into the Manager's review view (`views::metadata::page`), via
     /// the `Route::Metadata` hook in `navigate_to`/`navigate_top_level`.
     pub(crate) metadata_mgr: metadata_manager::MetadataManager,
+    /// Bumped every time a metadata write is applied (overlay/embed). Mixed into
+    /// [`library_fingerprint`](Self::library_fingerprint) so an Apply invalidates
+    /// the memoized album/artist/track/genre groupings even when the change
+    /// touches only a few tracks the fingerprint's sampling would otherwise miss.
+    pub(crate) metadata_apply_gen: u64,
     /// Settings -> Music Data: the Metadata Manager's default write destination,
     /// seeded into `metadata_mgr.dest` once, at [`State::new`]. Persisted; changing
     /// it never touches an already-open review session's live choice (only the
@@ -1002,6 +1007,11 @@ struct State {
     /// ([`views::library::track_list`]) has been dismissed. Session-only (not
     /// persisted): a relaunch shows it again while any track still needs review.
     pub(crate) metadata_banner_dismissed: bool,
+    /// Whether the universal "N tracks need metadata" toast (shown on any route,
+    /// not just the Library, with a "Review" action that opens the Manager) has
+    /// been dismissed. Session-only, like [`metadata_banner_dismissed`](Self::
+    /// metadata_banner_dismissed): a relaunch re-raises it while the count is nonzero.
+    pub(crate) metadata_pending_toast_dismissed: bool,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1958,9 +1968,11 @@ impl State {
                 dest: config::load_metadata_default_dest(),
                 ..metadata_manager::MetadataManager::default()
             },
+            metadata_apply_gen: 0,
             metadata_default_dest: config::load_metadata_default_dest(),
             metadata_embed_backup: config::load_metadata_embed_backup(),
             metadata_banner_dismissed: false,
+            metadata_pending_toast_dismissed: false,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -2221,6 +2233,10 @@ impl State {
     pub(crate) fn library_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        // A metadata write (overlay/embed Apply) bumps this, so every grouping
+        // memo rebuilds even when the change touches only a few tracks that the
+        // track sampling below would otherwise skip.
+        self.metadata_apply_gen.hash(&mut h);
         let lib = &self.library;
         lib.len().hash(&mut h);
         let n = lib.len();
@@ -5764,6 +5780,11 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
         Err(err) => metadata_manager::ApplyNotice::Failed(err.to_string()),
     });
     s.metadata_mgr.last_report = result.ok();
+    // Refetch the library so the applied overrides show, bump the apply
+    // generation so every memoized album/artist/track/genre grouping rebuilds
+    // (the fingerprint's sampling alone can miss a handful of changed tracks),
+    // and rebuild the review session so applied tracks drop out of it.
+    s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
     s.library = s.host.views_by(s.sort_axis);
     s.metadata_mgr.rebuild(&s.library);
 }

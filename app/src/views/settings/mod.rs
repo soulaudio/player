@@ -295,6 +295,44 @@ fn music_data_card(s: &State, p: &Palette) -> El {
                     .child(add_source_trigger(p)),
             ),
     );
+    // Tracks that still need metadata review, surfaced in the data pane itself (not
+    // only the Library banner / universal toast) with a one-press "Review" that opens
+    // the Manager. Accent-tinted card = action available, matching the Library banner.
+    let needs_review = crate::metadata_manager::needs_metadata_count(&s.library);
+    if needs_review > 0 {
+        c = c.child(
+            row()
+                .key("settings-metadata-warning")
+                .center_y()
+                .gap(space::SM)
+                .px(space::MD)
+                .py(space::SM)
+                .radius(radius::MD)
+                .fill(p.accent.alpha(0.12))
+                .child(icon(&icons::INFO, 16.0).color(p.accent))
+                .child(
+                    text(tn("library.needsMetadata", needs_review))
+                        .font(type_::BODY)
+                        .color(p.fg)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(
+                    el().key("settings-metadata-review")
+                        .role("button")
+                        .label(t!("library.reviewMetadata").to_string())
+                        .focusable(true)
+                        .px(space::MD)
+                        .py(space::XS)
+                        .radius(radius::SM)
+                        .fill(p.accent)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .child(text(t!("library.reviewMetadata").to_string()).color(p.bg))
+                        .on_press(|s: &mut State| crate::open_metadata_manager(s)),
+                ),
+        );
+    }
     // A missing-files notice from the most recent scan (host `Event::TracksMissing`),
     // cleared on the next Sources refresh. Accent colour so it reads as "action
     // needed" (the Task 9 "Review" affordance opens the per-file list). `wrap` so a

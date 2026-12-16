@@ -418,6 +418,27 @@ metadata.dest.label:
   zh: '写入到'
   cs: 'Zapsat do'
   ja: '書き込み先'
+metadata.policy.override:
+  en: 'Override'
+  de: 'Überschreiben'
+  es: 'Sobrescribir'
+  zh: '覆盖'
+  cs: 'Přepsat'
+  ja: '上書き'
+metadata.policy.fill:
+  en: 'Fill empty only'
+  de: 'Nur Leere füllen'
+  es: 'Solo rellenar vacíos'
+  zh: '仅填补空缺'
+  cs: 'Jen doplnit prázdné'
+  ja: '空欄のみ補完'
+metadata.keepBackup:
+  en: 'Keep .bak'
+  de: '.bak behalten'
+  es: 'Conservar .bak'
+  zh: '保留 .bak'
+  cs: 'Ponechat .bak'
+  ja: '.bak を保持'
 metadata.dest.overlay:
   en: 'Overlay'
   de: 'Overlay'

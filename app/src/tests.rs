@@ -2487,6 +2487,45 @@ fn app_layout_contains_itself_in_every_locale() {
 /// desktop width and a narrow (mobile) one. German (the longest-label locale)
 /// clipped the "Clear" bulk button off the modal's right edge at narrow widths
 /// until the toolbar buttons were flattened to wrap individually; the desktop
+/// The "fill empty only" apply policy drops, from each edit, any field the
+/// track already has a non-blank value for, so a bulk set never overwrites an
+/// existing tag; a field the track lacks is kept, and an edit left with no
+/// fields is removed.
+#[test]
+fn fill_only_keeps_edits_only_for_empty_fields() {
+    use soul_player_host::{MetaField, TrackEdit, TrackView};
+    let lib = vec![TrackView {
+        audio_key: 5,
+        title: Some("Existing Title".into()),
+        album: None,
+        ..Default::default()
+    }];
+    let edits = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![
+            (MetaField::Title, Some("New Title".into())),
+            (MetaField::Album, Some("New Album".into())),
+        ],
+    }];
+    let filtered = crate::filter_fill_only(edits, &lib);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].fields.len(),
+        1,
+        "only the empty-field edit survives"
+    );
+    assert_eq!(filtered[0].fields[0].0, MetaField::Album);
+
+    // An edit whose every field is already filled drops out entirely.
+    let all_filled = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![(MetaField::Title, Some("x".into()))],
+    }];
+    assert!(crate::filter_fill_only(all_filled, &lib).is_empty());
+}
+
 /// `app_layout_contains_itself_in_every_locale` sweep never caught it because
 /// the buttons fit at 900px+. Guards that regression across every locale.
 #[test]

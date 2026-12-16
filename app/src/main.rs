@@ -1004,12 +1004,15 @@ struct State {
     /// NEXT fresh one), so it can't yank the destination out from under an
     /// in-progress Apply.
     pub(crate) metadata_default_dest: MetaDest,
-    /// Settings -> Music Data: keep a `.bak` of each original file when the
-    /// Metadata Manager writes to the Embed/Both destination. Persisted, default
-    /// on. NOTE: v1 only persists and displays this preference; the host's
-    /// `EmbedWriter` (`apply_embed_edits`) still writes `make_backup: true`
-    /// unconditionally, so turning this off does not yet skip the backup.
+    /// Keep a `.bak` of each original file when the Metadata Manager writes to
+    /// the Embed/Both destination. Persisted, default on; threaded through
+    /// `apply_metadata_edits` and toggleable per-apply in the Manager footer.
     pub(crate) metadata_embed_backup: bool,
+    /// Apply policy: when true, a pending edit is written only where the track's
+    /// field is currently empty (a safe bulk "fill the gaps"); when false
+    /// (default), an edit overrides the existing value. Session-only, toggled in
+    /// the Manager footer.
+    pub(crate) metadata_fill_only: bool,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1977,6 +1980,7 @@ impl State {
             metadata_apply_gen: 0,
             metadata_default_dest: config::load_metadata_default_dest(),
             metadata_embed_backup: config::load_metadata_embed_backup(),
+            metadata_fill_only: false,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -5767,15 +5771,43 @@ pub(crate) fn cancel_metadata_apply(s: &mut State) {
 /// never run inline on the UI thread in the running app. Mirrors
 /// `connect_remote_source`'s shape: spawn with a cloned host + `AppHandle`, or
 /// fall back to an inline call when there is no `app_handle` (headless tests).
+/// Drop, from each edit, any field the track already has a non-blank value for,
+/// so a "fill empty only" apply never overwrites an existing tag. An edit left
+/// with no fields is removed entirely.
+fn filter_fill_only(
+    mut edits: Vec<soul_player_host::TrackEdit>,
+    library: &[TrackView],
+) -> Vec<soul_player_host::TrackEdit> {
+    use crate::metadata_manager::UiField;
+    let by_key: std::collections::HashMap<u64, &TrackView> =
+        library.iter().map(|t| (t.audio_key, t)).collect();
+    edits.retain_mut(|e| {
+        if let Some(t) = by_key.get(&e.audio_key) {
+            e.fields.retain(|(mf, _)| {
+                UiField::from_meta_field(*mf)
+                    .value_of(t)
+                    .is_none_or(|v| v.trim().is_empty())
+            });
+        }
+        !e.fields.is_empty()
+    });
+    edits
+}
+
 fn spawn_metadata_apply(s: &mut State) {
     // Flush a value typed into an inline cell but not yet Enter-committed, so a
     // press of Apply never silently drops the edit the user is mid-typing.
     views::metadata::commit_meta_edit(s);
-    let edits = s.metadata_mgr.pending_edits();
+    let mut edits = s.metadata_mgr.pending_edits();
+    // Fill-empty policy: keep only edits to fields the track does not already have.
+    if s.metadata_fill_only {
+        edits = filter_fill_only(edits, &s.library);
+    }
     if edits.is_empty() {
         return;
     }
     let dest = s.metadata_mgr.dest;
+    let keep_backup = s.metadata_embed_backup;
     s.metadata_mgr.applying = true;
     // Clear any stale toast from a previous apply so only this run's result shows.
     s.metadata_mgr.apply_notice = None;
@@ -5783,14 +5815,14 @@ fn spawn_metadata_apply(s: &mut State) {
         Some(handle) => {
             let host = s.host.clone();
             std::thread::spawn(move || {
-                let result = host.apply_metadata_edits(&edits, dest);
+                let result = host.apply_metadata_edits(&edits, dest, keep_backup);
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     finish_apply(s, result);
                 });
             });
         }
         None => {
-            let result = s.host.apply_metadata_edits(&edits, dest);
+            let result = s.host.apply_metadata_edits(&edits, dest, keep_backup);
             finish_apply(s, result);
         }
     }

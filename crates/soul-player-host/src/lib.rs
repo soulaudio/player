@@ -3853,13 +3853,14 @@ impl PlayerHandle {
         &self,
         edits: &[TrackEdit],
         dest: MetaDest,
+        keep_backup: bool,
     ) -> std::io::Result<WriteReport> {
         match dest {
             MetaDest::Overlay => self.apply_overlay_edits(edits),
-            MetaDest::Embed => self.apply_embed_edits(edits),
+            MetaDest::Embed => self.apply_embed_edits(edits, keep_backup),
             MetaDest::Both => {
                 self.apply_overlay_edits(edits)?;
-                self.apply_embed_edits(edits)
+                self.apply_embed_edits(edits, keep_backup)
             }
         }
     }
@@ -3876,10 +3877,18 @@ impl PlayerHandle {
     /// Stamp `edits` into their files via the verified [`EmbedWriter`], then rescan
     /// the affected roots so the new embedded tags are re-read. See
     /// [`apply_metadata_edits`](Self::apply_metadata_edits).
-    fn apply_embed_edits(&self, edits: &[TrackEdit]) -> std::io::Result<WriteReport> {
-        // A destructive write to the user's files keeps a `.bak` of each original
-        // (the write is otherwise irreversible, unlike the overlay).
-        let report = EmbedWriter { make_backup: true }.apply(edits)?;
+    fn apply_embed_edits(
+        &self,
+        edits: &[TrackEdit],
+        keep_backup: bool,
+    ) -> std::io::Result<WriteReport> {
+        // A destructive write to the user's files optionally keeps a `.bak` of each
+        // original (the write is otherwise irreversible, unlike the overlay); the
+        // caller chooses via the apply flow's keep-backup toggle.
+        let report = EmbedWriter {
+            make_backup: keep_backup,
+        }
+        .apply(edits)?;
         // Re-read the touched roots so the projection picks up the fresh on-disk
         // tags; the overlay (if any) still layers over them, keyed by audio_key,
         // which a metadata-only retag leaves unchanged.
@@ -7372,6 +7381,7 @@ mod tests {
                     fields: vec![(MetaField::Artist, Some("Overridden Artist".to_owned()))],
                 }],
                 MetaDest::Overlay,
+                true,
             )
             .expect("the overlay apply persists");
         assert_eq!(report.applied, 1);
@@ -7436,6 +7446,7 @@ mod tests {
                 fields: vec![(MetaField::Title, Some("A New Title".to_owned()))],
             }],
             MetaDest::Overlay,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -7451,6 +7462,7 @@ mod tests {
                 fields: vec![(MetaField::Title, None)],
             }],
             MetaDest::Overlay,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -7494,6 +7506,7 @@ mod tests {
                 fields: vec![(MetaField::Artist, Some("Only One".to_owned()))],
             }],
             MetaDest::Overlay,
+            true,
         )
         .unwrap();
 
@@ -7537,6 +7550,7 @@ mod tests {
                 fields: vec![(MetaField::Artist, Some("Carries Through".to_owned()))],
             }],
             MetaDest::Overlay,
+            true,
         )
         .unwrap();
 
@@ -7572,6 +7586,7 @@ mod tests {
                     fields: vec![(MetaField::Title, Some("X".to_owned()))],
                 }],
                 MetaDest::Embed,
+                true,
             )
             .expect("the embed batch runs (per-file outcomes ride in the report)");
         assert_eq!(report.applied, 0, "a missing file cannot be embedded");

@@ -143,6 +143,21 @@ impl UiField {
         }
     }
 
+    /// The inverse of [`to_meta_field`](Self::to_meta_field): the `UiField` that
+    /// mirrors a host [`MetaField`], so an apply-time filter can read a track's
+    /// current value (via [`value_of`](Self::value_of)) for a wire edit.
+    pub(crate) fn from_meta_field(field: MetaField) -> Self {
+        match field {
+            MetaField::Title => UiField::Title,
+            MetaField::Artist => UiField::Artist,
+            MetaField::Album => UiField::Album,
+            MetaField::AlbumArtist => UiField::AlbumArtist,
+            MetaField::Year => UiField::Year,
+            MetaField::Track => UiField::Track,
+            MetaField::Disc => UiField::Disc,
+        }
+    }
+
     /// This field's current value on `track`, as a plain string (the two
     /// numeric fields render as bare numbers, a `0`/unknown reads as absent).
     /// The year prefers `original_date` over `release_date`, the same

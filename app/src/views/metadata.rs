@@ -1361,6 +1361,7 @@ fn footer(s: &State, p: &Palette) -> El {
     if let Some(report) = &s.metadata_mgr.last_report {
         footer = footer.child(result_panel(p, report));
     }
+    footer = footer.child(write_options_row(s, p, dest));
     // The destination picker sizes to its three segments (a flexible spacer
     // pushes Apply to the right edge), rather than stretching the segmented bar
     // across the whole footer; the hint sits on its own line below.
@@ -1389,6 +1390,92 @@ fn footer(s: &State, p: &Palette) -> El {
                 .font(type_::CAPTION)
                 .color(p.text_secondary)
                 .wrap(),
+        )
+}
+
+/// The per-apply write options above the destination/Apply row: the conflict
+/// policy (Override vs Fill empty) and, for a destructive embed, a keep-`.bak`
+/// toggle.
+fn write_options_row(s: &State, p: &Palette, dest: MetaDest) -> El {
+    let fill = s.metadata_fill_only;
+    let seg = |key: &str, label: String, this_fill: bool| {
+        let base = el()
+            .key(key.to_string())
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .px(space::MD)
+            .py(space::XS)
+            .radius(radius::XS)
+            .center()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.metadata_fill_only = this_fill);
+        if this_fill == fill {
+            base.fill(p.primary)
+                .child(text(label).font(type_::LABEL).color(p.bg))
+        } else {
+            base.hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .child(text(label).font(type_::LABEL).color(p.fg))
+        }
+    };
+    let policy = row()
+        .key("metadata-policy")
+        .center_y()
+        .gap(space::XXS)
+        .fill(p.muted)
+        .radius(radius::SM)
+        .padding(space::XXS)
+        .child(seg(
+            "metadata-policy-override",
+            t!("metadata.policy.override").to_string(),
+            false,
+        ))
+        .child(seg(
+            "metadata-policy-fill",
+            t!("metadata.policy.fill").to_string(),
+            true,
+        ));
+    let mut options = row()
+        .key("metadata-write-options")
+        .center_y()
+        .gap(space::LG)
+        .flex_wrap()
+        .child(policy);
+    if dest != MetaDest::Overlay {
+        options = options.child(backup_toggle(s, p));
+    }
+    options
+}
+
+/// A labelled checkbox for keeping a `.bak` of each embedded file (persisted).
+fn backup_toggle(s: &State, p: &Palette) -> El {
+    let on = s.metadata_embed_backup;
+    let mut mark = el()
+        .w(18.0)
+        .h(18.0)
+        .radius(radius::XS)
+        .center()
+        .border(1.0, if on { p.primary } else { p.border });
+    if on {
+        mark = mark
+            .fill(p.primary)
+            .child(icon(&icons::CHECK, 12.0).color(p.bg));
+    }
+    row()
+        .key("metadata-keep-backup")
+        .role("button")
+        .label(t!("metadata.keepBackup").to_string())
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut State| crate::set_metadata_embed_backup(s, !s.metadata_embed_backup))
+        .child(mark)
+        .child(
+            text(t!("metadata.keepBackup").to_string())
+                .font(type_::LABEL)
+                .color(p.text_secondary),
         )
 }
 

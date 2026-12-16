@@ -316,7 +316,15 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     // plain re-nav never flashes a skeleton); keyed on the STRUCTURAL fingerprint so the loudness
     // sweep never re-triggers it. Shares the real list's scroll container so the viewport is
     // identical across the swap.
-    let body = if q.is_empty() && !s.tracks_body_ready() {
+    //
+    // `tracks_body_ready` is called UNCONDITIONALLY (not short-circuited behind `q.is_empty()`), so
+    // it records the current structural fingerprint EVERY frame the page renders. A search view
+    // shows real rows (never a skeleton), but the poll's `settle_tracks_skeleton` still needs that
+    // record to flip the page `warm`; without it, a structural change (a rescan completing) while a
+    // search is active left `settle` waiting for a skeleton paint that never comes, spinning the
+    // poll's `wake_after` at 60 Hz.
+    let body_ready = s.tracks_body_ready();
+    let body = if q.is_empty() && !body_ready {
         scrollbar::attach(
             col()
                 .key("tracks")
@@ -1027,6 +1035,54 @@ mod tests {
             count_keys(&rt, "track-skeleton-row-"),
             0,
             "the skeleton is gone once the real rows have settled"
+        );
+    }
+
+    /// Regression: a search active on the Tracks page must NOT spin the skeleton poll. The view
+    /// renders real (search) rows rather than a skeleton, but `settle_tracks_skeleton` still needs
+    /// the page marked warm so it stops requesting frames. `tracks_body_ready` is therefore called
+    /// EVERY frame (not short-circuited behind the empty-query check), so a structural library
+    /// change while searching settles instead of waking the poll forever (a 60 Hz CPU spin before
+    /// the fix).
+    #[test]
+    fn a_search_active_on_tracks_does_not_spin_the_skeleton_poll() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.route = crate::Route::Library;
+        s.library = (0..60u32).map(|i| tv(i, Some("FLAC"))).collect();
+        s.warmer.wire();
+        s.library_search = rune::TextEdit::new("t3"); // a search is active (cold page)
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        rt.frame(0.0); // renders the search (real) rows AND records the structural fingerprint
+        // The search view shows real rows, never a skeleton.
+        let skel = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("track-skeleton-row-"))
+            })
+            .count();
+        assert_eq!(skel, 0, "a search shows real rows, not a cold skeleton");
+        // The poll must CONVERGE: one settle flips the page warm (the frame recorded the
+        // fingerprint), and a further settle then returns false (no more wakes). Before the fix
+        // `settle` returned true forever because the short-circuited `tracks_body_ready` never
+        // recorded the fingerprint for a non-empty query.
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| {
+            s.settle_tracks_skeleton();
+        });
+        assert!(
+            !rt.state.settle_tracks_skeleton(),
+            "with a search active, settle must converge (mark warm), not spin the poll at 60 Hz"
         );
     }
 

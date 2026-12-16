@@ -1719,6 +1719,10 @@ struct State {
     /// not `Clone`/`PartialEq` (which that slice derives); the slice's filter
     /// logic reads this as a query string. Cleared when the modal opens.
     pub(crate) metadata_search: rune::TextEdit,
+    /// (All tracks) the in-progress text for the cell being edited inline, if
+    /// any (`metadata_mgr.editing` says which cell). On State for the same reason
+    /// as `metadata_search`: `rune::TextEdit` is not `Clone`/`PartialEq`.
+    pub(crate) metadata_edit_buf: rune::TextEdit,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2161,6 +2165,7 @@ impl State {
             uninstall_confirm: false,
             library_search: rune::TextEdit::new(""),
             metadata_search: rune::TextEdit::new(""),
+            metadata_edit_buf: rune::TextEdit::new(""),
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),
@@ -5713,6 +5718,14 @@ pub(crate) fn close_dropdown(s: &mut State) {
 pub(crate) fn open_metadata_manager(s: &mut State) {
     s.metadata_search = rune::TextEdit::new("");
     s.metadata_mgr.show(&s.library);
+    // Open on the review tab when the scanner has flagged something; otherwise
+    // land straight on the free-form All-tracks editor (nothing to review).
+    let mode = if s.needs_review_count() > 0 {
+        metadata_manager::MetadataMode::Review
+    } else {
+        metadata_manager::MetadataMode::AllTracks
+    };
+    s.metadata_mgr.set_mode(mode);
 }
 
 /// Close the "Fix Tags" modal (backdrop click / Escape / the ✕). Leaves the
@@ -5751,6 +5764,9 @@ pub(crate) fn cancel_metadata_apply(s: &mut State) {
 /// `connect_remote_source`'s shape: spawn with a cloned host + `AppHandle`, or
 /// fall back to an inline call when there is no `app_handle` (headless tests).
 fn spawn_metadata_apply(s: &mut State) {
+    // Flush a value typed into an inline cell but not yet Enter-committed, so a
+    // press of Apply never silently drops the edit the user is mid-typing.
+    views::metadata::commit_meta_edit(s);
     let edits = s.metadata_mgr.pending_edits();
     if edits.is_empty() {
         return;
@@ -5799,6 +5815,9 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
     s.metadata_mgr.last_report = result.ok();
     if wrote {
         s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+        // The free-form manual edits have been written; drop them so they are not
+        // re-applied and the Apply count returns to the accepted-guess total.
+        s.metadata_mgr.clear_manual();
     }
     // Refetch the library so applied overrides show and rebuild the review
     // session so applied tracks drop out of it.

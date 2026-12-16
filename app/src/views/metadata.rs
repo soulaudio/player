@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use rune::{Color, Cursor, Cx, El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row, text};
 
-use soul_player_host::{MetaDest, WriteReport};
+use soul_player_host::{MetaDest, TrackView, WriteReport};
 
 use crate::State;
 use crate::metadata_manager::{Candidate, Conf, UiField};
@@ -178,8 +178,15 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
         .layout_size("metadata-modal-card")
         .is_some_and(|[w, _]| w < GRID_MIN_W);
 
-    let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
-    let rows = build_rows(s, &visible);
+    let rows = match s.metadata_mgr.mode {
+        crate::metadata_manager::MetadataMode::Review => {
+            let visible = s.metadata_mgr.visible_indices(&s.metadata_search.text);
+            build_rows(s, &visible)
+        }
+        crate::metadata_manager::MetadataMode::AllTracks => {
+            all_tracks_rows(s, &s.metadata_search.text)
+        }
+    };
 
     // Size the card to its content up to a cap, so a short review reads as a
     // compact centered dialogue (not a full-height panel with an empty middle)
@@ -231,6 +238,26 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
             .instant_changes()
             .child(card.modal(true, crate::close_metadata_manager)),
     )
+}
+
+/// (All tracks) start editing a cell inline: flush any edit already in progress,
+/// then seed the shared edit buffer with the cell's current value and focus it,
+/// and record which `(audio_key, field)` is live.
+pub(crate) fn begin_meta_edit(s: &mut State, key: u64, field: UiField, current: &str) {
+    commit_meta_edit(s);
+    s.metadata_edit_buf = rune::TextEdit::new(current);
+    s.metadata_edit_buf.focused = true;
+    s.metadata_mgr.editing = Some((key, field));
+}
+
+/// (All tracks) commit the live inline edit to the manual-value map and stop
+/// editing. A no-op when nothing is being edited. Also called before an Apply so
+/// a value typed but not yet Enter-committed is still written.
+pub(crate) fn commit_meta_edit(s: &mut State) {
+    if let Some((key, field)) = s.metadata_mgr.editing.take() {
+        let value = s.metadata_edit_buf.text.clone();
+        s.metadata_mgr.set_manual(key, field, value);
+    }
 }
 
 /// The title row: "Fix Tags", a one-line summary of how many tracks need review,
@@ -526,15 +553,184 @@ fn grid_header(p: &Palette) -> El {
         .child(el().w(CHEV_W))
 }
 
+/// (All tracks) a flat, search-filtered list of every library track as File rows
+/// (`idx` = library index, not candidate index). Flat rather than album-grouped:
+/// the tab is search-first (find a track, fix it); grouping the whole library is
+/// deferred to a later pass.
+fn all_tracks_rows(s: &State, query: &str) -> Vec<MetaRow> {
+    let q = query.trim().to_lowercase();
+    let matches = |t: &TrackView| {
+        if q.is_empty() {
+            return true;
+        }
+        let hit = |o: Option<&str>| o.is_some_and(|x| x.to_lowercase().contains(&q));
+        hit(t.title.as_deref()) || hit(t.artist.as_deref()) || hit(t.album.as_deref())
+    };
+    s.library
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches(t))
+        .map(|(idx, t)| MetaRow::File {
+            idx,
+            audio_key: t.audio_key,
+        })
+        .collect()
+}
+
+/// (All tracks) one library track's row: a stable identity label (its current
+/// title) then a free-form-editable cell per primary field, with a per-row
+/// expander opening the full-field detail editor. Mirrors [`file_row`]'s columns
+/// so both tabs line up under the same grid header.
+fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, compact: bool) -> El {
+    let expanded = s.metadata_mgr.is_expanded(audio_key);
+    let identity = track.title.clone().unwrap_or_default();
+    if compact {
+        let mut stack = col()
+            .key(format!("meta-file-{audio_key}"))
+            .min_w(0.0)
+            .gap(space::SM)
+            .py(space::SM)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(
+                text(identity)
+                    .font(type_::ITEM_STRONG)
+                    .color(p.fg)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
+            stack = stack.child(labelled_edit_row(p, s, audio_key, field, track));
+        }
+        return stack;
+    }
+    let id_cell = text(identity)
+        .font(type_::ITEM)
+        .color(p.fg)
+        .grow(GROW_FILE)
+        .min_w(0.0)
+        .truncate();
+    let [c_title, c_artist, c_album] =
+        UiField::PRIMARY.map(|f| current_cell(p, s, audio_key, f, track));
+    let main = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(space::MD)
+        .child(id_cell)
+        .child(c_title.grow(GROW_TITLE))
+        .child(c_artist.grow(GROW_ARTIST))
+        .child(c_album.grow(GROW_ALBUM))
+        .child(el().w(CONF_W))
+        .child(expander(p, audio_key, true, expanded));
+    let mut rowcol = col()
+        .key(format!("meta-file-{audio_key}"))
+        .gap(space::XS)
+        .min_w(0.0)
+        .py(space::SM)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .hover(p.fg.alpha(0.03))
+        .child(main);
+    if expanded {
+        let mut detail = col()
+            .key(format!("meta-detail-{audio_key}"))
+            .gap(space::XXS)
+            .pl(space::XL)
+            .pb(space::XS);
+        for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
+            detail = detail.child(labelled_edit_row(p, s, audio_key, field, track));
+        }
+        rowcol = rowcol.child(detail);
+    }
+    rowcol
+}
+
+/// A "Field   [editable value]" line for the All-tracks compact layout and detail
+/// panel: the field name over a fixed floor width, then the editable cell.
+fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+    row()
+        .center_y()
+        .gap(space::MD)
+        .min_w(0.0)
+        .child(
+            text(field_label(field))
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .min_w(space::XXL * 3.0),
+        )
+        .child(current_cell(p, s, key, field, track))
+}
+
+/// (All tracks) one editable field cell: shows the current value (a manual edit
+/// in the accent colour, the track's own value in fg, an empty field muted), and
+/// turns into a text input while this exact `(audio_key, field)` is being edited.
+fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+    let cell_key = format!("meta-edit-{key}-{}", field_slug(field));
+    if s.metadata_mgr.editing == Some((key, field)) {
+        return row()
+            .key(format!("{cell_key}-box"))
+            .grow(1.0)
+            .min_w(0.0)
+            .px(space::SM)
+            .py(space::XXS)
+            .radius(radius::XS)
+            .fill(p.muted)
+            .child(
+                rune::text_input(&s.metadata_edit_buf, type_::ITEM)
+                    .key(format!("{cell_key}-input"))
+                    .single_line()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .color(p.fg)
+                    .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
+                    .on_submit(|s: &mut State, _tx| commit_meta_edit(s)),
+            );
+    }
+    let manual = s.metadata_mgr.manual_value(key, field);
+    let value = manual
+        .map(str::to_string)
+        .or_else(|| field.value_of(track))
+        .unwrap_or_default();
+    let seed = value.clone();
+    let (shown, color) = if value.is_empty() {
+        (t!("metadata.none").to_string(), p.text_secondary.alpha(0.6))
+    } else if manual.is_some() {
+        (value, p.primary)
+    } else {
+        (value, p.fg)
+    };
+    el().key(cell_key)
+        .role("button")
+        .label(format!("{}: {}", field_label(field), shown))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::XS)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .on_press(move |s: &mut State| begin_meta_edit(s, key, field, &seed))
+        .child(
+            text(shown)
+                .font(type_::ITEM)
+                .color(color)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
 /// The scrollable, virtualized grid body (or its empty state). `body_h` is the
 /// explicit height the caller sized for the list (content-capped), so the card
 /// fits its content rather than always filling the window.
 fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) -> El {
     if rows.is_empty() {
-        let msg = if s.metadata_mgr.candidates.is_empty() {
-            t!("metadata.empty")
-        } else {
-            t!("metadata.noMatch")
+        use crate::metadata_manager::MetadataMode;
+        let msg = match s.metadata_mgr.mode {
+            // All tracks: either the library is empty or the search matched nothing.
+            MetadataMode::AllTracks => t!("metadata.noMatch"),
+            MetadataMode::Review if s.metadata_mgr.candidates.is_empty() => t!("metadata.empty"),
+            MetadataMode::Review => t!("metadata.noMatch"),
         };
         return col()
             .key("metadata-empty")
@@ -571,9 +767,17 @@ fn body(s: &State, p: &Palette, rows: Vec<MetaRow>, compact: bool, body_h: f32) 
                 MetaRow::Group { label, indices } => {
                     group_header(&pal, label.clone(), indices.clone(), i)
                 }
-                MetaRow::File { idx, audio_key } => match s.metadata_mgr.candidates.get(*idx) {
-                    Some(c) => file_row(&pal, s, *idx, *audio_key, c, compact),
-                    None => el().key(format!("meta-file-{audio_key}")),
+                MetaRow::File { idx, audio_key } => match s.metadata_mgr.mode {
+                    crate::metadata_manager::MetadataMode::Review => {
+                        match s.metadata_mgr.candidates.get(*idx) {
+                            Some(c) => file_row(&pal, s, *idx, *audio_key, c, compact),
+                            None => el().key(format!("meta-file-{audio_key}")),
+                        }
+                    }
+                    crate::metadata_manager::MetadataMode::AllTracks => match s.library.get(*idx) {
+                        Some(t) => all_tracks_row(&pal, s, *audio_key, t, compact),
+                        None => el().key(format!("meta-file-{audio_key}")),
+                    },
                 },
             },
         )

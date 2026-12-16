@@ -78,7 +78,7 @@ pub(crate) enum ConfFilter {
 /// kept distinct from the host wire type so a review session's shape never
 /// silently drifts with the host contract. One variant per [`field_bits`] bit,
 /// in the same order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum UiField {
     Title,
     Artist,
@@ -147,7 +147,7 @@ impl UiField {
     /// numeric fields render as bare numbers, a `0`/unknown reads as absent).
     /// The year prefers `original_date` over `release_date`, the same
     /// precedence the rest of the UI uses.
-    fn value_of(self, track: &TrackView) -> Option<String> {
+    pub(crate) fn value_of(self, track: &TrackView) -> Option<String> {
         match self {
             UiField::Title => track.title.clone(),
             UiField::Artist => track.artist.as_deref().map(str::to_string),
@@ -275,6 +275,15 @@ pub(crate) struct MetadataManager {
     /// Which tab the modal shows: the scanner-flagged review, or the whole
     /// library for free-form editing (see [`MetadataMode`]).
     pub(crate) mode: MetadataMode,
+    /// (All tracks) the cell being edited inline right now, as `(audio_key,
+    /// field)`; `None` when nothing is mid-edit. The in-progress text lives in
+    /// `State::metadata_edit_buf` (the framework routes keystrokes to a
+    /// `rune::TextEdit` on State, like the search box).
+    pub(crate) editing: Option<(u64, UiField)>,
+    /// (All tracks) committed free-form field values, keyed by `(audio_key,
+    /// field)`. Folded into [`pending_edits`](Self::pending_edits) and written by
+    /// the same Apply path as accepted guesses; a manual value wins over a guess.
+    pub(crate) manual: std::collections::HashMap<(u64, UiField), String>,
 }
 
 /// The Manager's two tabs: [`Review`](MetadataMode::Review) is the scanner-flagged
@@ -302,6 +311,8 @@ impl Default for MetadataManager {
             conf_filter: ConfFilter::All,
             expanded: HashSet::new(),
             mode: MetadataMode::Review,
+            editing: None,
+            manual: std::collections::HashMap::new(),
         }
     }
 }
@@ -465,6 +476,28 @@ impl MetadataManager {
         self.mode = mode;
     }
 
+    /// (All tracks) the committed free-form value for a cell, if any.
+    pub(crate) fn manual_value(&self, key: u64, field: UiField) -> Option<&str> {
+        self.manual.get(&(key, field)).map(String::as_str)
+    }
+
+    /// (All tracks) record a free-form value for a cell; a blank value clears it
+    /// (so editing back to empty leaves no pending change).
+    pub(crate) fn set_manual(&mut self, key: u64, field: UiField, value: String) {
+        let v = value.trim();
+        if v.is_empty() {
+            self.manual.remove(&(key, field));
+        } else {
+            self.manual.insert((key, field), v.to_string());
+        }
+    }
+
+    /// Drop all pending manual edits (after a successful Apply has written them).
+    pub(crate) fn clear_manual(&mut self) {
+        self.manual.clear();
+        self.editing = None;
+    }
+
     /// Whether `cand` clears the active [`conf_filter`](Self::conf_filter): it
     /// has at least one guess at or above the filtered floor. A candidate with
     /// no guesses clears only `All`.
@@ -583,43 +616,56 @@ impl MetadataManager {
     /// cheap predicate the view calls every frame to enable/disable Apply,
     /// without allocating (and cloning) the whole edit batch each time.
     pub(crate) fn has_pending_edits(&self) -> bool {
-        self.candidates
-            .iter()
-            .any(|c| c.fields.iter().any(|f| f.accepted))
+        !self.manual.is_empty()
+            || self
+                .candidates
+                .iter()
+                .any(|c| c.fields.iter().any(|f| f.accepted))
     }
 
     /// How many files have at least one accepted guess, i.e. how many
     /// [`TrackEdit`]s [`pending_edits`](Self::pending_edits) would yield. Shown on
     /// the Apply button so the user sees how many files a write would touch.
     pub(crate) fn pending_count(&self) -> usize {
-        self.candidates
+        let mut keys: HashSet<u64> = self
+            .candidates
             .iter()
             .filter(|c| c.fields.iter().any(|f| f.accepted))
-            .count()
+            .map(|c| c.audio_key)
+            .collect();
+        keys.extend(self.manual.keys().map(|(k, _)| *k));
+        keys.len()
     }
 
-    /// Collect the accepted guesses into a batch of host [`TrackEdit`]s, one
-    /// per candidate with at least one accepted field (a candidate with none
-    /// accepted contributes nothing, so an all-rejected review yields an empty
-    /// batch rather than a batch of no-op edits).
+    /// Collect the accepted guesses AND the free-form manual edits into one batch
+    /// of host [`TrackEdit`]s, one per file with at least one edit. A field that
+    /// has both an accepted guess and a manual value takes the manual value
+    /// (explicit user intent wins). `path` is left empty: the overlay keys on
+    /// `audio_key` and the embed writer resolves the file from it host-side.
     pub(crate) fn pending_edits(&self) -> Vec<TrackEdit> {
-        self.candidates
-            .iter()
-            .filter_map(|c| {
-                let fields: Vec<(MetaField, Option<String>)> = c
-                    .fields
-                    .iter()
-                    .filter(|f| f.accepted)
-                    .map(|f| (f.field.to_meta_field(), f.guessed.clone()))
-                    .collect();
-                if fields.is_empty() {
-                    return None;
-                }
-                Some(TrackEdit {
-                    audio_key: c.audio_key,
-                    path: c.path.clone(),
-                    fields,
-                })
+        use std::collections::HashMap;
+        let mut by_key: HashMap<u64, HashMap<MetaField, Option<String>>> = HashMap::new();
+        for c in &self.candidates {
+            for f in c.fields.iter().filter(|f| f.accepted) {
+                by_key
+                    .entry(c.audio_key)
+                    .or_default()
+                    .insert(f.field.to_meta_field(), f.guessed.clone());
+            }
+        }
+        for ((key, field), value) in &self.manual {
+            by_key
+                .entry(*key)
+                .or_default()
+                .insert(field.to_meta_field(), Some(value.clone()));
+        }
+        by_key
+            .into_iter()
+            .filter(|(_, fields)| !fields.is_empty())
+            .map(|(audio_key, fields)| TrackEdit {
+                audio_key,
+                path: PathBuf::new(),
+                fields: fields.into_iter().collect(),
             })
             .collect()
     }
@@ -639,6 +685,35 @@ mod tests {
         assert_eq!(mgr.mode, MetadataMode::AllTracks);
         mgr.set_mode(MetadataMode::Review);
         assert_eq!(mgr.mode, MetadataMode::Review);
+    }
+
+    #[test]
+    fn manual_edits_feed_pending_and_a_blank_clears_them() {
+        let mut mgr = MetadataManager::default();
+        assert!(!mgr.has_pending_edits());
+        mgr.set_manual(100, UiField::Album, "Manual Album".into());
+        assert_eq!(mgr.manual_value(100, UiField::Album), Some("Manual Album"));
+        assert!(mgr.has_pending_edits());
+        assert_eq!(mgr.pending_count(), 1);
+        let edits = mgr.pending_edits();
+        let e = edits
+            .iter()
+            .find(|e| e.audio_key == 100)
+            .expect("a manual edit yields a TrackEdit for its audio_key");
+        assert!(
+            e.fields
+                .iter()
+                .any(|(_, v)| v.as_deref() == Some("Manual Album")),
+            "the manual value is in the batch"
+        );
+        // Editing back to blank removes the pending change.
+        mgr.set_manual(100, UiField::Album, "   ".into());
+        assert_eq!(mgr.manual_value(100, UiField::Album), None);
+        assert!(!mgr.has_pending_edits());
+        // clear_manual drops everything (as a successful Apply does).
+        mgr.set_manual(7, UiField::Title, "X".into());
+        mgr.clear_manual();
+        assert!(!mgr.has_pending_edits());
     }
 
     /// The standalone predicate the Library banner reuses: true for an

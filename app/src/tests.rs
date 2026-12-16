@@ -2497,16 +2497,32 @@ fn metadata_modal_fits_in_every_locale() {
         scale: 2.0,
     };
     let viewports = [(1100.0_f32, 760.0_f32), (440.0, 820.0)];
+    type NamedScene = (&'static str, fn(&mut State));
+    let scenes: [NamedScene; 2] = [("review", scene_metadata), ("all", scene_metadata_all)];
     let mut failures = Vec::new();
     for &viewport in &viewports {
         for &loc in LOCALES {
-            let mut s = populated_state();
-            scene_metadata(&mut s);
-            apply_locale(loc);
-            let mut rt = Runtime::new(s, view, viewport, env);
-            rt.frame(0.0);
-            for bad in horizontal_overflows(&rt, viewport.0) {
-                failures.push(format!("[{loc}@{}] {bad}", viewport.0));
+            for (name, scene) in scenes {
+                let mut s = populated_state();
+                scene(&mut s);
+                // In All-tracks, also exercise a cell mid-edit (the inline text
+                // input) so its box is measured for overflow, not just the labels.
+                if name == "all"
+                    && let Some(key) = s.library.first().map(|t| t.audio_key)
+                {
+                    crate::views::metadata::begin_meta_edit(
+                        &mut s,
+                        key,
+                        crate::metadata_manager::UiField::Album,
+                        "Editing",
+                    );
+                }
+                apply_locale(loc);
+                let mut rt = Runtime::new(s, view, viewport, env);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, viewport.0) {
+                    failures.push(format!("[{name}/{loc}@{}] {bad}", viewport.0));
+                }
             }
         }
     }

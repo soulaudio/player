@@ -455,6 +455,49 @@ mod tests {
         assert!(ids(&s).contains(&ToastId::Update));
     }
 
+    #[test]
+    fn the_needs_metadata_toast_tracks_the_library_and_its_gates() {
+        let mut s = State::new(soul_player_host::PlayerHandle::recording());
+        // Empty library -> nothing to review.
+        assert!(
+            !ids(&s).contains(&ToastId::MetadataPending),
+            "no toast with an empty library"
+        );
+        // A default track has no artist/album, so it needs review -> a toast with a
+        // single primary "Review" action.
+        s.library = vec![soul_player_host::TrackView::default()];
+        let t = active_toasts(&s)
+            .into_iter()
+            .find(|t| t.id == ToastId::MetadataPending)
+            .expect("a track needing metadata raises the toast");
+        assert_eq!(t.actions.len(), 1, "exactly one Review action");
+        assert!(t.actions[0].primary, "Review is the primary action");
+        // Held back while the Manager is already open, and right after an Apply.
+        s.metadata_mgr.open = true;
+        assert!(
+            !ids(&s).contains(&ToastId::MetadataPending),
+            "hidden while the Manager is open"
+        );
+        s.metadata_mgr.open = false;
+        s.metadata_mgr.apply_notice = Some(ApplyNotice::Applied {
+            applied: 1,
+            failed: 0,
+        });
+        assert!(
+            !ids(&s).contains(&ToastId::MetadataPending),
+            "hidden while the apply result toast is up"
+        );
+        s.metadata_mgr.apply_notice = None;
+        // Shown again, then dismissing it silences the session.
+        assert!(ids(&s).contains(&ToastId::MetadataPending));
+        dismiss(&mut s, ToastId::MetadataPending);
+        assert!(
+            !ids(&s).contains(&ToastId::MetadataPending),
+            "dismissed for the session"
+        );
+        assert!(s.metadata_pending_toast_dismissed);
+    }
+
     fn local_status(path: &str, available: bool) -> soul_player_host::SourceStatus {
         soul_player_host::SourceStatus {
             path: std::path::PathBuf::from(path),

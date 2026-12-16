@@ -585,6 +585,14 @@ pub(crate) fn scene_metadata(s: &mut State) {
         // attention), so the grid shows a no-guess candidate too.
         mk(401, "Untitled", None, None, 0, 0),
     ];
+    // Real path-inference always extracts a value with the field, so give each
+    // track-inferred row a track number (1, 2, 3) rather than leaving the guess
+    // value empty (which would read as a meaningless "(none)" in review).
+    for (i, t) in s.library.iter_mut().enumerate() {
+        if t.inferred & fb::TRACK != 0 {
+            t.track_no = (i as u16 % 3) + 1;
+        }
+    }
     s.metadata_mgr.show(&s.library);
     // Open one row's expander so the snapshot + a11y sweep cover the extra-field rows.
     s.metadata_mgr.toggle_expanded(303);

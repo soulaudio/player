@@ -265,14 +265,15 @@ fn header_bar(s: &State, p: &Palette) -> El {
                 .role("button")
                 .label(t!("metadata.close").to_string())
                 .focusable(true)
-                .w(CHEV_W)
-                .h(CHEV_W)
+                .w(space::XXL)
+                .h(space::XXL)
                 .radius(radius::SM)
                 .center()
                 .cursor(Cursor::Pointer)
                 .hover(p.fg.alpha(fx::HOVER))
                 .press(p.fg.alpha(fx::PRESS))
-                .child(icon(&icons::X, 16.0).color(p.text_secondary)),
+                .on_press(crate::close_metadata_manager)
+                .child(icon(&icons::X, 18.0).color(p.text_secondary)),
         )
 }
 
@@ -605,11 +606,6 @@ fn group_header(p: &Palette, label: String, indices: Rc<[usize]>, i: usize) -> E
 fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, compact: bool) -> El {
     let all_accepted = !c.fields.is_empty() && c.fields.iter().all(|f| f.accepted);
     let any_accepted = c.fields.iter().any(|f| f.accepted);
-    let has_extra = UiField::EXTRA
-        .iter()
-        .any(|&f| c.fields.iter().any(|g| g.field == f));
-    let expanded = s.metadata_mgr.is_expanded(audio_key);
-
     let check = row_checkbox(
         p,
         ci,
@@ -618,61 +614,78 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
         all_accepted,
         any_accepted,
     );
+
+    if compact {
+        // Stacked + labelled: the full (wrapping) file name and a confidence dot
+        // on top, then one "Field   value" line per inferred guess. Every value
+        // is labelled, so a narrow window stays readable where a truncated grid
+        // would not; all fields show inline (no separate expander).
+        let conf = if c.fields.is_empty() {
+            el()
+        } else {
+            conf_dot(p, row_conf(c))
+        };
+        let mut fields_col = col().min_w(0.0).gap(space::XS).pl(space::XXL);
+        for g in &c.fields {
+            fields_col = fields_col.child(labelled_field_row(p, ci, audio_key, g.field, c));
+        }
+        return col()
+            .key(format!("meta-file-{audio_key}"))
+            .min_w(0.0)
+            .gap(space::SM)
+            .py(space::SM)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(
+                row()
+                    .gap(space::MD)
+                    .min_w(0.0)
+                    .child(check)
+                    .child(
+                        text(c.display_path.clone())
+                            .font(type_::ITEM_STRONG)
+                            .color(p.fg)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(conf),
+            )
+            .child(fields_col);
+    }
+
+    // Desktop grid: file label + a cell per primary column, with the rarer
+    // fields behind the row's expander.
+    let has_extra = UiField::EXTRA
+        .iter()
+        .any(|&f| c.fields.iter().any(|g| g.field == f));
+    let expanded = s.metadata_mgr.is_expanded(audio_key);
     let file_label = text(c.display_path.clone())
         .font(type_::ITEM)
         .color(p.fg)
         .grow(GROW_FILE)
         .min_w(0.0)
         .truncate();
-    // A no-guess candidate (a blank artist/album with nothing inferred) carries
-    // no confidence, so it shows no dot rather than a misleading "Low".
+    // A no-guess candidate carries no confidence, so it shows no dot (not "Low").
     let dot = if c.fields.is_empty() {
         el().w(CONF_W)
     } else {
         el().w(CONF_W).child(conf_dot(p, row_conf(c)))
     };
     let chevron = expander(p, audio_key, has_extra, expanded);
-
-    let primary_cells = UiField::PRIMARY.map(|f| field_cell(p, ci, audio_key, f, c, false));
-    let [c_title, c_artist, c_album] = primary_cells;
-
-    let main: El = if compact {
-        // Stacked: file label, then the primary cells wrap below it.
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(space::SM)
-            .child(
-                row()
-                    .center_y()
-                    .gap(space::SM)
-                    .child(file_label)
-                    .child(dot)
-                    .child(chevron),
-            )
-            .child(
-                row()
-                    .gap(space::SM)
-                    .flex_wrap()
-                    .child(c_title)
-                    .child(c_artist)
-                    .child(c_album),
-            )
-    } else {
-        // Column gaps match the grid header's `MD`, so the cells line up under
-        // their headers.
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .center_y()
-            .gap(space::MD)
-            .child(file_label)
-            .child(c_title.grow(GROW_TITLE))
-            .child(c_artist.grow(GROW_ARTIST))
-            .child(c_album.grow(GROW_ALBUM))
-            .child(dot)
-            .child(chevron)
-    };
+    let [c_title, c_artist, c_album] =
+        UiField::PRIMARY.map(|f| field_cell(p, ci, audio_key, f, c, false));
+    // Column gaps match the grid header's `MD`, so cells line up under headers.
+    let main = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(space::MD)
+        .child(file_label)
+        .child(c_title.grow(GROW_TITLE))
+        .child(c_artist.grow(GROW_ARTIST))
+        .child(c_album.grow(GROW_ALBUM))
+        .child(dot)
+        .child(chevron);
 
     let mut rowcol = col()
         .key(format!("meta-file-{audio_key}"))
@@ -786,22 +799,27 @@ fn extra_rows(p: &Palette, ci: usize, audio_key: u64, c: &Candidate) -> El {
         .pb(space::XS);
     for &field in &UiField::EXTRA {
         if c.fields.iter().any(|g| g.field == field) {
-            stack = stack.child(
-                row()
-                    .center_y()
-                    .gap(space::SM)
-                    .min_w(0.0)
-                    .child(
-                        text(field_label(field))
-                            .font(type_::CAPTION)
-                            .color(p.text_secondary)
-                            .w(96.0),
-                    )
-                    .child(field_cell(p, ci, audio_key, field, c, true)),
-            );
+            stack = stack.child(labelled_field_row(p, ci, audio_key, field, c));
         }
     }
     stack
+}
+
+/// A labelled, toggleable "Field   value" line: the field name over a fixed
+/// width, then the clickable guess cell. Shared by the desktop expander and the
+/// compact (stacked) layout, where every value needs its field named.
+fn labelled_field_row(p: &Palette, ci: usize, audio_key: u64, field: UiField, c: &Candidate) -> El {
+    row()
+        .center_y()
+        .gap(space::MD)
+        .min_w(0.0)
+        .child(
+            text(field_label(field))
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .w(space::XXL * 3.0),
+        )
+        .child(field_cell(p, ci, audio_key, field, c, true))
 }
 
 /// A confidence dot + label for a file row (its strongest field's confidence).
@@ -1296,6 +1314,157 @@ mod tests {
         assert!(
             rt.find("meta-file-2").is_none(),
             "the Low row is filtered out"
+        );
+    }
+
+    /// A view that tolerates a closed modal (an inert keyed node), so a test can
+    /// click Close and re-render without the overlay's `expect`.
+    fn test_view_opt(s: &State, cx: &mut Cx<State>) -> El {
+        let p = crate::current_palette(s, cx.system_dark());
+        overlay(s, &p, cx, 2.0).unwrap_or_else(|| el().key("metadata-closed"))
+    }
+
+    /// Simulate a full click on the element with `key`: move, press, release,
+    /// settle a frame (so the reducer runs and the next render reflects it).
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("no element {key:?} to click"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    /// e2e: the header ✕ dismisses the modal. Regression guard for the close
+    /// button rendering without an `on_press` handler (it looked clickable but
+    /// did nothing).
+    #[test]
+    fn close_button_dismisses_the_modal() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view_opt, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(rt.state.metadata_mgr.open, "the modal starts open");
+        assert!(rt.find("metadata-close").is_some(), "the ✕ renders");
+        click(&mut rt, "metadata-close");
+        assert!(!rt.state.metadata_mgr.open, "clicking ✕ closes the modal");
+        assert!(
+            rt.find("metadata-modal-card").is_none(),
+            "the modal card is gone after close"
+        );
+    }
+
+    /// e2e: clicking a field cell toggles exactly that guess's acceptance.
+    #[test]
+    fn clicking_a_cell_toggles_acceptance() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        // A Low-confidence title starts rejected.
+        let s = open_with(vec![inferred_track(
+            7,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            1 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        let accepted = |rt: &Runtime<State>| rt.state.metadata_mgr.candidates[0].fields[0].accepted;
+        assert!(!accepted(&rt), "a Low guess starts rejected");
+        click(&mut rt, "meta-cell-7-title");
+        assert!(accepted(&rt), "clicking the cell accepts the guess");
+        click(&mut rt, "meta-cell-7-title");
+        assert!(!accepted(&rt), "a second click rejects it again");
+    }
+
+    /// e2e: the toolbar bulk actions drive acceptance across the filtered set.
+    #[test]
+    fn bulk_clear_and_select_all_drive_acceptance() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        // A High guess starts pre-accepted.
+        let s = open_with(vec![inferred_track(
+            1,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.state.metadata_mgr.has_pending_edits(),
+            "a High guess starts accepted"
+        );
+        click(&mut rt, "metadata-bulk-clear");
+        assert!(
+            !rt.state.metadata_mgr.has_pending_edits(),
+            "Clear rejects everything"
+        );
+        click(&mut rt, "metadata-bulk-selectall");
+        assert!(
+            rt.state.metadata_mgr.has_pending_edits(),
+            "Select all accepts everything"
+        );
+    }
+
+    /// e2e: Apply with a file-touching destination (`Embed`) opens the write
+    /// confirm rather than writing straight away.
+    #[test]
+    fn apply_with_embed_opens_the_confirm() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "G",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.dest = MetaDest::Embed;
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(!rt.state.metadata_mgr.confirm_embed, "no confirm yet");
+        click(&mut rt, "metadata-apply");
+        assert!(
+            rt.state.metadata_mgr.confirm_embed,
+            "Apply with Embed parks on the write confirm"
+        );
+    }
+
+    /// Below the grid-width threshold the layout stacks: the column header is
+    /// dropped and each row renders its labelled field lines instead of the
+    /// cramped grid. A second frame lets the measured card width settle so the
+    /// compact branch engages.
+    #[test]
+    fn narrow_width_uses_the_stacked_layout() {
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        let mut rt = Runtime::new(s, test_view, (640.0, 900.0), env());
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("metadata-grid-header").is_none(),
+            "the grid column header is dropped in the stacked layout"
+        );
+        assert!(
+            rt.find("meta-file-1").is_some() && rt.find("meta-cell-1-title").is_some(),
+            "the file row and its labelled title guess still render"
         );
     }
 }

@@ -1010,15 +1010,6 @@ struct State {
     /// `EmbedWriter` (`apply_embed_edits`) still writes `make_backup: true`
     /// unconditionally, so turning this off does not yet skip the backup.
     pub(crate) metadata_embed_backup: bool,
-    /// Whether the Library "N tracks need metadata" banner
-    /// ([`views::library::track_list`]) has been dismissed. Session-only (not
-    /// persisted): a relaunch shows it again while any track still needs review.
-    pub(crate) metadata_banner_dismissed: bool,
-    /// Whether the universal "N tracks need metadata" toast (shown on any route,
-    /// not just the Library, with a "Review" action that opens the Manager) has
-    /// been dismissed. Session-only, like [`metadata_banner_dismissed`](Self::
-    /// metadata_banner_dismissed): a relaunch re-raises it while the count is nonzero.
-    pub(crate) metadata_pending_toast_dismissed: bool,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1979,8 +1970,6 @@ impl State {
             metadata_apply_gen: 0,
             metadata_default_dest: config::load_metadata_default_dest(),
             metadata_embed_backup: config::load_metadata_embed_backup(),
-            metadata_banner_dismissed: false,
-            metadata_pending_toast_dismissed: false,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,

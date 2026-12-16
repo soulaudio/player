@@ -320,6 +320,47 @@ fn toggle_settings(s: &mut State) {
     }
 }
 
+/// The Fix-Tags launcher that sits just right of the settings gear: a pencil
+/// icon that opens the Metadata Manager, with an inline count pill when tracks
+/// still need review (`State::needs_review_count`). The single ambient signal,
+/// replacing the old Library banner / toast / Settings-card indicators.
+fn metadata_button(s: &State, p: &Palette) -> El {
+    let count = s.needs_review_count();
+    let mut inner = row()
+        .center_y()
+        .gap(space::XXS)
+        .child(icon(&icons::PENCIL, 16.0).color(p.text_secondary));
+    if count > 0 {
+        let label = if count > 99 {
+            "99+".to_string()
+        } else {
+            count.to_string()
+        };
+        inner = inner.child(
+            el().key("sidebar-metadata-badge")
+                .min_w(16.0)
+                .h(16.0)
+                .px(space::XXS)
+                .radius(radius::FULL)
+                .fill(p.accent)
+                .center()
+                .child(text(label).font(type_::CAPTION).color(p.bg)),
+        );
+    }
+    el().key("sidebar-metadata")
+        .role("button")
+        .label(t!("metadata.title").to_string())
+        .help(t!("metadata.title").to_string())
+        .focusable(true)
+        .padding(space::SNUG)
+        .radius(radius::MD)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .on_press(|s: &mut State| crate::open_metadata_manager(s))
+        .child(inner)
+}
+
 /// The bottom footer (old app's `SettingsFooter`): a Settings gear on the left,
 /// the muted app version on the right, under a top border.
 fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
@@ -358,6 +399,7 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                     .press(p.fg.alpha(fx::PRESS))
             }
         })
+        .child(metadata_button(s, p))
         .child(
             text(VERSION)
                 .font(type_::LABEL.mono())

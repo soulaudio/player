@@ -11,7 +11,6 @@ use rune::{Cursor, El, col, el, icon, row, text};
 use soul_player_host::SourceKind;
 
 use crate::metadata_manager::ApplyNotice;
-use crate::plural::tn;
 use crate::theme::Palette;
 use crate::ui::{Viewport, fx, radius, space, type_};
 use crate::updater::UpdateStatus;
@@ -37,10 +36,6 @@ pub(crate) enum ToastId {
     /// The Metadata Manager's last Apply finished (fields written, or a hard
     /// error); raised from `State::metadata_mgr.apply_notice`.
     MetadataApplied,
-    /// The library has tracks that need metadata review; a universal, dismissible
-    /// nudge with a "Review" action that opens the Manager. Raised whenever the
-    /// count is nonzero and not dismissed this session.
-    MetadataPending,
 }
 
 impl ToastId {
@@ -52,7 +47,6 @@ impl ToastId {
             ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-{k}"),
             ToastId::PlaybackFailed => "toast-playback".to_string(),
             ToastId::MetadataApplied => "toast-metadata-applied".to_string(),
-            ToastId::MetadataPending => "toast-metadata-pending".to_string(),
         }
     }
     fn dismiss_key(&self) -> String {
@@ -63,7 +57,6 @@ impl ToastId {
             ToastId::SourceSaveFailed(k) => format!("toast-source-save-failed-dismiss-{k}"),
             ToastId::PlaybackFailed => "toast-playback-dismiss".to_string(),
             ToastId::MetadataApplied => "toast-metadata-applied-dismiss".to_string(),
-            ToastId::MetadataPending => "toast-metadata-pending-dismiss".to_string(),
         }
     }
 }
@@ -230,35 +223,6 @@ fn active_toasts(s: &State) -> Vec<Toast> {
         });
     }
 
-    // Tracks that still need metadata review: a universal nudge (any route, not just
-    // the Library banner) with a one-press "Review" that opens the Manager. Held back
-    // while a scan is running (the count churns as the library fills, so wait for the
-    // final number), while the Manager is already open (you are reviewing), and right
-    // after an Apply (the Applied toast above owns that moment); dismissed otherwise.
-    if s.scan_progress.is_none()
-        && !s.metadata_pending_toast_dismissed
-        && !s.metadata_mgr.open
-        && s.metadata_mgr.apply_notice.is_none()
-    {
-        // Count only once the cheap gates pass (memoized, but this also skips it
-        // entirely in the common dismissed / scanning / reviewing states).
-        let pending = s.needs_review_count();
-        if pending > 0 {
-            out.push(Toast {
-                id: ToastId::MetadataPending,
-                icon: &icons::INFO,
-                title: tn("library.needsMetadata", pending),
-                body: None,
-                actions: vec![Action {
-                    key: "toast-metadata-review",
-                    label: t!("library.reviewMetadata").to_string(),
-                    run: crate::open_metadata_manager,
-                    primary: true,
-                }],
-            });
-        }
-    }
-
     out
 }
 
@@ -300,9 +264,6 @@ pub(crate) fn dismiss(s: &mut State, id: ToastId) {
         ToastId::PlaybackFailed => s.playback_notice = None,
         // Clear the one-shot apply outcome (the in-view result panel keeps the detail).
         ToastId::MetadataApplied => s.metadata_mgr.apply_notice = None,
-        // Silence the needs-review nudge for the session (a relaunch re-raises it while
-        // the count is still nonzero); the "Review" action routes here after opening.
-        ToastId::MetadataPending => s.metadata_pending_toast_dismissed = true,
     }
 }
 
@@ -458,60 +419,6 @@ mod tests {
             switch_to_native: false,
         });
         assert!(ids(&s).contains(&ToastId::Update));
-    }
-
-    #[test]
-    fn the_needs_metadata_toast_tracks_the_library_and_its_gates() {
-        let mut s = State::new(soul_player_host::PlayerHandle::recording());
-        // Empty library -> nothing to review.
-        assert!(
-            !ids(&s).contains(&ToastId::MetadataPending),
-            "no toast with an empty library"
-        );
-        // A default track has no artist/album, so it needs review -> a toast with a
-        // single primary "Review" action.
-        s.library = vec![soul_player_host::TrackView::default()];
-        let t = active_toasts(&s)
-            .into_iter()
-            .find(|t| t.id == ToastId::MetadataPending)
-            .expect("a track needing metadata raises the toast");
-        assert_eq!(t.actions.len(), 1, "exactly one Review action");
-        assert!(t.actions[0].primary, "Review is the primary action");
-        // Held back while the Manager is already open, and right after an Apply.
-        s.metadata_mgr.open = true;
-        assert!(
-            !ids(&s).contains(&ToastId::MetadataPending),
-            "hidden while the Manager is open"
-        );
-        s.metadata_mgr.open = false;
-        // Held back while a scan is running (the count is still churning).
-        s.scan_progress = Some(soul_player_host::ScanProgress {
-            phase: soul_player_host::ScanPhase::Extracting,
-            done: 10,
-            total: 100,
-        });
-        assert!(
-            !ids(&s).contains(&ToastId::MetadataPending),
-            "hidden while a scan is in progress"
-        );
-        s.scan_progress = None;
-        s.metadata_mgr.apply_notice = Some(ApplyNotice::Applied {
-            applied: 1,
-            failed: 0,
-        });
-        assert!(
-            !ids(&s).contains(&ToastId::MetadataPending),
-            "hidden while the apply result toast is up"
-        );
-        s.metadata_mgr.apply_notice = None;
-        // Shown again, then dismissing it silences the session.
-        assert!(ids(&s).contains(&ToastId::MetadataPending));
-        dismiss(&mut s, ToastId::MetadataPending);
-        assert!(
-            !ids(&s).contains(&ToastId::MetadataPending),
-            "dismissed for the session"
-        );
-        assert!(s.metadata_pending_toast_dismissed);
     }
 
     fn local_status(path: &str, available: bool) -> soul_player_host::SourceStatus {

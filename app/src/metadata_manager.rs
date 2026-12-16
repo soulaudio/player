@@ -189,6 +189,46 @@ impl UiField {
             UiField::Genre => track.genre.as_deref().map(str::to_string),
         }
     }
+
+    /// Whether this field holds an ordered LIST of values (multiple artists /
+    /// genres) rather than a single scalar, so a committed value is split on the
+    /// separator, de-duplicated, and re-joined. Album-artist is multi-value too
+    /// (co-headlined albums); title/album/year/track/disc are scalars.
+    pub(crate) fn is_multi_value(self) -> bool {
+        matches!(
+            self,
+            UiField::Artist | UiField::AlbumArtist | UiField::Genre
+        )
+    }
+}
+
+/// The canonical multi-value separator for DISPLAY and re-join: a semicolon and a
+/// space (the MusicBrainz / Picard convention). Chosen over "/" (which breaks
+/// "AC/DC") and "," (which breaks "Earth, Wind & Fire"). On INPUT we split on a
+/// bare ";", so whatever spacing the user types ("A;B", "A ; B") normalizes to
+/// this.
+pub(crate) const MULTI_SEP: &str = "; ";
+
+/// Normalize a committed cell value. A [multi-value](UiField::is_multi_value)
+/// field is split on ";", each value trimmed with inner whitespace collapsed,
+/// blank entries dropped, exact duplicates removed (first-seen order kept), then
+/// re-joined with [`MULTI_SEP`]. A scalar field is just trimmed + collapsed.
+/// Values are never case-folded or reordered: artist casing and order carry
+/// meaning ("Tyler, The Creator", primary artist first).
+pub(crate) fn normalize_field_value(field: UiField, raw: &str) -> String {
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !field.is_multi_value() {
+        return collapse(raw);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(';') {
+        let v = collapse(part);
+        if v.is_empty() || out.contains(&v) {
+            continue;
+        }
+        out.push(v);
+    }
+    out.join(MULTI_SEP)
 }
 
 /// One field's path-inferred guess for a [`Candidate`] track: the guessed
@@ -510,11 +550,11 @@ impl MetadataManager {
     /// (All tracks) record a free-form value for a cell; a blank value clears it
     /// (so editing back to empty leaves no pending change).
     pub(crate) fn set_manual(&mut self, key: u64, field: UiField, value: String) {
-        let v = value.trim();
+        let v = normalize_field_value(field, &value);
         if v.is_empty() {
             self.manual.remove(&(key, field));
         } else {
-            self.manual.insert((key, field), v.to_string());
+            self.manual.insert((key, field), v);
         }
     }
 
@@ -790,6 +830,94 @@ mod tests {
         mgr.clear_manual();
         assert!(!mgr.is_selected(20));
         assert!(!mgr.has_pending_edits());
+    }
+
+    #[test]
+    fn multi_value_normalize_splits_trims_dedups_and_keeps_order() {
+        // Multiple artists: split on ";", and whatever spacing the user types
+        // normalizes to the canonical "; ".
+        assert_eq!(
+            normalize_field_value(UiField::Artist, "Artist A; Artist B; Artist C"),
+            "Artist A; Artist B; Artist C"
+        );
+        assert_eq!(
+            normalize_field_value(UiField::Artist, "Artist A;Artist B"),
+            "Artist A; Artist B"
+        );
+        assert_eq!(
+            normalize_field_value(UiField::Artist, "Artist A ; Artist B"),
+            "Artist A; Artist B"
+        );
+        // Blank entries dropped, inner whitespace collapsed, exact duplicates
+        // removed, first-seen order kept.
+        assert_eq!(
+            normalize_field_value(UiField::Artist, "Artist A;  ; Artist  B ; Artist A"),
+            "Artist A; Artist B"
+        );
+        // A trailing separator leaves no empty trailing value.
+        assert_eq!(normalize_field_value(UiField::Artist, "Solo; "), "Solo");
+        // Casing is NEVER folded ("beta" and "BETA" stay distinct) and order is
+        // NEVER changed; only an EXACT duplicate is dropped.
+        assert_eq!(
+            normalize_field_value(UiField::Artist, "beta; Alpha; BETA; beta"),
+            "beta; Alpha; BETA"
+        );
+        // Genre and album-artist are multi-value too.
+        assert_eq!(
+            normalize_field_value(UiField::Genre, "Rock; Jazz; Rock"),
+            "Rock; Jazz"
+        );
+        assert_eq!(
+            normalize_field_value(UiField::AlbumArtist, "Various; Various Artists"),
+            "Various; Various Artists"
+        );
+        // Scalars are just trimmed + whitespace-collapsed, and keep a ";" verbatim
+        // (a title/album is one value, not a list).
+        assert_eq!(
+            normalize_field_value(UiField::Title, "  A  Long   Title  "),
+            "A Long Title"
+        );
+        assert_eq!(
+            normalize_field_value(UiField::Album, "Disc 1; Disc 2"),
+            "Disc 1; Disc 2"
+        );
+    }
+
+    #[test]
+    fn editing_a_multi_artist_cell_adds_then_removes_values() {
+        let mut mgr = MetadataManager::default();
+        // One artist to start.
+        mgr.set_manual(1, UiField::Artist, "Artist A".into());
+        assert_eq!(mgr.manual_value(1, UiField::Artist), Some("Artist A"));
+        // Add a second (the user appends "; Artist B").
+        mgr.set_manual(1, UiField::Artist, "Artist A; Artist B".into());
+        assert_eq!(
+            mgr.manual_value(1, UiField::Artist),
+            Some("Artist A; Artist B")
+        );
+        // Remove the first (the user edits down to just the second).
+        mgr.set_manual(1, UiField::Artist, "Artist B".into());
+        assert_eq!(mgr.manual_value(1, UiField::Artist), Some("Artist B"));
+        // Clearing to blank drops the edit entirely.
+        mgr.set_manual(1, UiField::Artist, String::new());
+        assert_eq!(mgr.manual_value(1, UiField::Artist), None);
+    }
+
+    #[test]
+    fn bulk_set_multi_value_normalizes_each_selected_track() {
+        let mut mgr = MetadataManager::default();
+        mgr.toggle_selected(10);
+        mgr.toggle_selected(20);
+        // A messy bulk value is normalized the same as an inline edit.
+        mgr.set_selected_field(UiField::Artist, "Artist A;Artist A; Artist B");
+        assert_eq!(
+            mgr.manual_value(10, UiField::Artist),
+            Some("Artist A; Artist B")
+        );
+        assert_eq!(
+            mgr.manual_value(20, UiField::Artist),
+            Some("Artist A; Artist B")
+        );
     }
 
     /// The standalone predicate the Library banner reuses: true for an

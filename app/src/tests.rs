@@ -2576,6 +2576,59 @@ fn metadata_modal_fits_in_every_locale() {
     );
 }
 
+/// The modal card must fit SHORT / NARROW windows: the measured-chrome body
+/// sizing shrinks the body so the fixed header + footer are never clipped off
+/// the top or bottom. A regression guard for the body-cap vertical overflow.
+#[test]
+fn metadata_modal_card_fits_short_windows() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    // Realistic short / narrow windows (a desktop window this short is already
+    // cramped; below this the fixed chrome alone fills the window).
+    let viewports = [
+        (1100.0_f32, 440.0_f32),
+        (380.0, 580.0),
+        (900.0, 500.0),
+        (700.0, 520.0),
+    ];
+    let mut failures = Vec::new();
+    for &(w, h) in &viewports {
+        let mut s = populated_state();
+        scene_metadata_all(&mut s);
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        // Two frames so the measured-chrome body sizing (which reads the prior
+        // frame's layout) converges before we measure the card.
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("metadata-modal-card"));
+        let Some(card) = card else {
+            failures.push(format!("{w}x{h}: no modal card rendered"));
+            continue;
+        };
+        let [_, y, _, ch] = card.rect;
+        if y < -1.0 {
+            failures.push(format!("{w}x{h}: card top clipped (y={y:.0})"));
+        }
+        if y + ch > h + 1.0 {
+            failures.push(format!(
+                "{w}x{h}: card overflows window bottom (y+h={:.0} > {h:.0})",
+                y + ch
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "modal card does not fit short windows:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// The Task 11 completeness-plus-overflow safety net for the Playlists
 /// feature: the same contain-itself invariant
 /// `app_layout_contains_itself_in_every_locale` checks, but for the two

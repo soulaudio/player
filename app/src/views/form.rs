@@ -28,6 +28,7 @@ pub(crate) fn token_field(
     edit: &rune::TextEdit,
     active: bool,
     add_label: String,
+    value_max_w: f32,
     p: &Palette,
     on_begin: impl Fn(&mut State) + 'static,
     on_add: impl Fn(&mut State) + 'static,
@@ -43,7 +44,9 @@ pub(crate) fn token_field(
         .min_w(0.0);
     for (i, v) in values.iter().enumerate() {
         let rm = on_remove.clone();
-        field = field.child(chip(key, i, v, p, move |s: &mut State| rm(s, i)));
+        field = field.child(chip(key, i, v, value_max_w, p, move |s: &mut State| {
+            rm(s, i);
+        }));
     }
     if active {
         field = field.child(
@@ -80,11 +83,13 @@ pub(crate) fn token_field(
     field
 }
 
-/// One removable chip (pill): the value plus an x that calls `on_remove`.
+/// One removable chip (pill): the value (capped at `value_max_w` then ellipsized)
+/// plus an x that calls `on_remove`.
 pub(crate) fn chip(
     key: &str,
     i: usize,
     value: &str,
+    value_max_w: f32,
     p: &Palette,
     on_remove: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -104,7 +109,7 @@ pub(crate) fn chip(
             text(value.to_string())
                 .font(type_::CAPTION)
                 .color(p.fg)
-                .max_w(220.0)
+                .max_w(value_max_w)
                 .min_w(0.0)
                 .truncate(),
         )
@@ -134,6 +139,7 @@ pub(crate) fn multi_select_trigger(
     values: &[String],
     add_label: String,
     open: bool,
+    value_max_w: f32,
     p: &Palette,
     on_open: impl Fn(&mut State) + 'static,
     on_remove: impl Fn(&mut State, usize) + Clone + 'static,
@@ -147,7 +153,9 @@ pub(crate) fn multi_select_trigger(
         .min_w(0.0);
     for (i, v) in values.iter().enumerate() {
         let rm = on_remove.clone();
-        field = field.child(chip(key, i, v, p, move |s: &mut State| rm(s, i)));
+        field = field.child(chip(key, i, v, value_max_w, p, move |s: &mut State| {
+            rm(s, i);
+        }));
     }
     let border = if open { p.primary } else { p.border };
     field.child(

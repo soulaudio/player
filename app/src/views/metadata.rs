@@ -238,15 +238,42 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
     let avail_h = cx
         .layout_size("metadata-modal-scrim")
         .map_or(820.0, |[_, h]| h);
-    let body_cap = (avail_h * 0.62).max(140.0);
+    // Group the fixed top chrome (header + toolbar + optional bulk bar + grid
+    // header) so its height - which GROWS when the toolbar/bulk bar wrap at a
+    // narrow width - can be measured and subtracted from the window, keeping the
+    // card from ever growing past the window and clipping its header or footer.
+    let mut head = col()
+        .key("metadata-head")
+        .child(header_bar(s, p))
+        .child(toolbar(s, p));
+    if let Some(bar) = bulk_bar(s, p) {
+        head = head.child(bar);
+    }
+    if !compact {
+        head = head.child(grid_header(p));
+    }
+    // Body height = window minus the ACTUAL chrome (everything in the card that is
+    // not the scrolling body), measured as the prior frame's card height minus its
+    // body height - this captures every gap/border/padding the keyed sub-parts
+    // would miss - and the scrim's top/bottom margin. First frame has no
+    // measurement, so fall back high enough that the initial card never overshoots.
+    // The sizing converges within a frame as the body shrinks to fit.
+    let chrome = match (
+        cx.layout_size("metadata-modal-card"),
+        cx.layout_size("metadata-scroll"),
+    ) {
+        (Some([_, card_h]), Some([_, scroll_h])) => (card_h - scroll_h).max(0.0),
+        _ => 340.0,
+    };
+    let body_cap = (avail_h - chrome - space::LG * 2.0).max(48.0);
     let body_content = if rows.is_empty() {
         160.0
     } else {
         rows.len() as f32 * ROW_EST_H + space::XL
     };
-    let body_h = body_content.clamp(120.0, body_cap);
+    let body_h = body_content.clamp(48.0_f32.min(body_cap), body_cap);
 
-    let mut card = col()
+    let card = col()
         .key("metadata-modal-card")
         .focus_group()
         .w_full()
@@ -255,15 +282,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
         .fill(p.bg)
         .radius(radius::LG)
         .border(1.0, p.border)
-        .child(header_bar(s, p))
-        .child(toolbar(s, p));
-    if let Some(bar) = bulk_bar(s, p) {
-        card = card.child(bar);
-    }
-    if !compact {
-        card = card.child(grid_header(p));
-    }
-    card = card
+        .child(head)
         .child(body(s, p, rows, compact, body_h))
         .child(footer(s, p));
 
@@ -893,7 +912,7 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
                     ),
             );
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
-            stack = stack.child(labelled_edit_row(p, s, audio_key, field, track));
+            stack = stack.child(labelled_edit_row(p, s, audio_key, field, track, true));
         }
         return stack;
     }
@@ -938,7 +957,7 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
             .pl(space::XL)
             .pb(space::XS);
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
-            detail = detail.child(labelled_edit_row(p, s, audio_key, field, track));
+            detail = detail.child(labelled_edit_row(p, s, audio_key, field, track, false));
         }
         rowcol = rowcol.child(detail);
     }
@@ -949,9 +968,16 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
 /// panel: the field name over a fixed floor width, then the editable cell. A
 /// multi-value field (artist / album-artist / genre) edits as a chip token
 /// field; the rest as a single text cell.
-fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+fn labelled_edit_row(
+    p: &Palette,
+    s: &State,
+    key: u64,
+    field: UiField,
+    track: &TrackView,
+    compact: bool,
+) -> El {
     if field.is_multi_value() {
-        return labelled_token_row(p, s, key, field, track);
+        return labelled_token_row(p, s, key, field, track, compact);
     }
     row()
         .center_y()
@@ -966,15 +992,29 @@ fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &T
         .child(current_cell(p, s, key, field, track))
 }
 
+/// The width cap a chip value gets before it ellipsizes: tighter in the compact
+/// (narrow) stack so a long value never overflows the field, roomier in the wide
+/// detail.
+fn chip_value_max_w(compact: bool) -> f32 {
+    if compact { 150.0 } else { 260.0 }
+}
+
 /// (All tracks, multi-value fields) a labelled TOKEN editor: the current values
 /// as removable chips plus an inline add-input, instead of a single text cell.
 /// Add / remove each normalize + record one undo step.
-fn labelled_token_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+fn labelled_token_row(
+    p: &Palette,
+    s: &State,
+    key: u64,
+    field: UiField,
+    track: &TrackView,
+    compact: bool,
+) -> El {
     use crate::metadata_manager::MULTI_SEP;
     // Genre has a known vocabulary (the library's genres), so it edits through a
     // searchable multi-select dropdown rather than a free-text token field.
     if field == UiField::Genre {
-        return labelled_genre_row(p, s, key, track);
+        return labelled_genre_row(p, s, key, track, compact);
     }
     let values = field_values(s, key, field, track);
     let active = s.metadata_token_target == Some((key, field));
@@ -999,6 +1039,7 @@ fn labelled_token_row(p: &Palette, s: &State, key: u64, field: UiField, track: &
             &s.metadata_token_buf,
             active,
             add_label,
+            chip_value_max_w(compact),
             p,
             // Begin: commit any scalar cell edit, then focus this token input.
             move |s: &mut State| {
@@ -1048,7 +1089,7 @@ fn field_values(s: &State, key: u64, field: UiField, track: &TrackView) -> Vec<S
 /// (All tracks, Genre) a labelled multi-select: the current genres as removable
 /// chips plus a "+ Add Genre" trigger that opens a searchable dropdown over the
 /// library's genres (with a create-new row). Mounted panel: [`genre_combo_overlay`].
-fn labelled_genre_row(p: &Palette, s: &State, key: u64, track: &TrackView) -> El {
+fn labelled_genre_row(p: &Palette, s: &State, key: u64, track: &TrackView, compact: bool) -> El {
     use crate::metadata_manager::MULTI_SEP;
     let values = field_values(s, key, UiField::Genre, track);
     let trigger_key = format!("meta-genre-{key}");
@@ -1072,6 +1113,7 @@ fn labelled_genre_row(p: &Palette, s: &State, key: u64, track: &TrackView) -> El
             &values,
             add_label,
             open,
+            chip_value_max_w(compact),
             p,
             // Open/close the dropdown, resetting the search each open.
             move |s: &mut State| {
@@ -2386,6 +2428,54 @@ mod tests {
         assert_eq!(
             rt.state.metadata_mgr.manual_value(1, UiField::Genre),
             Some("Ambient")
+        );
+    }
+
+    /// e2e: a chain of real interactions - switch tabs, edit a cell (committed by
+    /// moving to another), then undo / redo / revert - each via a click, so every
+    /// control is reachable and does what it says.
+    #[test]
+    fn multi_interaction_tab_edit_undo_redo_revert() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let s = open_with(vec![
+            inferred_track(1, "Track One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Track Two", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // Switch to All tracks via its tab.
+        click(&mut rt, "metadata-tab-all");
+        assert_eq!(rt.state.metadata_mgr.mode, MetadataMode::AllTracks);
+        // Edit track 1's title, committing it by moving to track 2's cell.
+        click(&mut rt, "meta-edit-1-title");
+        assert_eq!(rt.state.metadata_mgr.editing, Some((1, UiField::Title)));
+        rt.state.metadata_edit_buf = rune::TextEdit::new("Renamed One");
+        click(&mut rt, "meta-edit-2-title");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            Some("Renamed One"),
+            "moving to another cell commits the edit"
+        );
+        // Undo / redo / revert through the toolbar buttons.
+        click(&mut rt, "metadata-undo");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            None,
+            "undo reverts the edit"
+        );
+        click(&mut rt, "metadata-redo");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            Some("Renamed One"),
+            "redo re-applies it"
+        );
+        click(&mut rt, "metadata-revert");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            None,
+            "revert discards the manual edit"
         );
     }
 

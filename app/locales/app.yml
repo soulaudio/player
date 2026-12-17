@@ -488,6 +488,13 @@ metadata.cancel:
   zh: '取消'
   cs: 'Zrušit'
   ja: 'キャンセル'
+metadata.applyToAlbum:
+  en: 'Apply to all %{count} album tracks'
+  de: 'Auf alle %{count} Albumtitel anwenden'
+  es: 'Aplicar a las %{count} pistas del álbum'
+  zh: '应用到专辑的全部 %{count} 首曲目'
+  cs: 'Použít na všech %{count} skladeb alba'
+  ja: 'アルバムの%{count}曲すべてに適用'
 metadata.dest.label:
   en: 'Write to'
   de: 'Schreiben nach'

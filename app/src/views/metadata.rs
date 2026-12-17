@@ -391,6 +391,67 @@ pub(crate) fn apply_bulk_field(s: &mut State, field: UiField) {
     s.metadata_mgr.push_history();
 }
 
+/// (All tracks) write this track's current value for `field` to EVERY track in
+/// the same album, so an album-wide change (album-artist, year, a shared artist)
+/// is made once. One undo step; a no-op for a single-track album or a blank value.
+/// (The applied edits ride the normal overlay/embed write + the apply generation
+/// re-indexes the Albums/Artists groupings, so navigation reflects the change.)
+pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
+    let Some(album) = s
+        .library
+        .iter()
+        .find(|t| t.audio_key == key)
+        .and_then(|t| t.album.clone())
+    else {
+        return;
+    };
+    let value = s
+        .metadata_mgr
+        .manual_value(key, field)
+        .map(str::to_string)
+        .or_else(|| {
+            s.library
+                .iter()
+                .find(|t| t.audio_key == key)
+                .and_then(|t| field.value_of(t))
+        })
+        .unwrap_or_default();
+    if value.trim().is_empty() {
+        return;
+    }
+    let keys: Vec<u64> = s
+        .library
+        .iter()
+        .filter(|t| t.album.as_deref() == Some(album.as_ref()))
+        .map(|t| t.audio_key)
+        .collect();
+    for k in keys {
+        s.metadata_mgr.set_manual(k, field, value.clone());
+    }
+    s.metadata_mgr.push_history();
+}
+
+/// (All tracks detail) a small "apply to the whole album" button for a field,
+/// shown only when the track's album spans more than one track (`album_count`).
+fn album_apply_button(p: &Palette, key: u64, field: UiField, album_count: usize) -> El {
+    let bkey = format!("meta-album-apply-{key}-{}", field_slug(field));
+    if album_count <= 1 {
+        return el().key(bkey);
+    }
+    el().key(bkey)
+        .role("button")
+        .label(t!("metadata.applyToAlbum", count => album_count).to_string())
+        .focusable(true)
+        .w(24.0)
+        .h(24.0)
+        .center()
+        .radius(radius::XS)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .child(icon(&icons::DISC, 13.0).color(p.text_secondary))
+        .on_press(move |s: &mut State| apply_field_to_album(s, key, field))
+}
+
 /// (All tracks) a leading tick that adds/removes a track from the bulk selection.
 fn select_checkbox(p: &Palette, key: u64, selected: bool) -> El {
     let mut mark = el()
@@ -1066,8 +1127,23 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
             .gap(space::XXS)
             .pl(space::XL)
             .pb(space::XS);
+        // How many tracks share this album, so each field can offer an
+        // "apply to the whole album" action (shown only for a multi-track album).
+        let album_count = track.album.as_deref().map_or(0, |a| {
+            s.library
+                .iter()
+                .filter(|t| t.album.as_deref() == Some(a))
+                .count()
+        });
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
-            detail = detail.child(labelled_edit_row(p, s, audio_key, field, track, false));
+            detail = detail.child(
+                row()
+                    .center_y()
+                    .gap(space::SM)
+                    .min_w(0.0)
+                    .child(labelled_edit_row(p, s, audio_key, field, track, false).grow(1.0))
+                    .child(album_apply_button(p, audio_key, field, album_count)),
+            );
         }
         rowcol = rowcol.child(detail);
     }
@@ -2715,6 +2791,33 @@ mod tests {
             rt.state.metadata_mgr.manual_value(1, UiField::Title),
             None,
             "the edit was not committed"
+        );
+    }
+
+    /// Applying a field to the album writes this track's value to every track in
+    /// the SAME album, leaving other albums untouched.
+    #[test]
+    fn apply_field_to_album_propagates_within_the_album_only() {
+        use crate::metadata_manager::UiField;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Shared Album", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Shared Album", field_bits::TITLE, 3 << shift),
+            inferred_track(3, "Other", "Different Album", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr
+            .set_manual(1, UiField::AlbumArtist, "The Band".into());
+        apply_field_to_album(&mut s, 1, UiField::AlbumArtist);
+        assert_eq!(
+            s.metadata_mgr.manual_value(2, UiField::AlbumArtist),
+            Some("The Band"),
+            "the other track in the same album gets it"
+        );
+        assert_eq!(
+            s.metadata_mgr.manual_value(3, UiField::AlbumArtist),
+            None,
+            "a different album is untouched"
         );
     }
 

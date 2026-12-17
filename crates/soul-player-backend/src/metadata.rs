@@ -307,11 +307,15 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                 // The user named this artist explicitly: group by the name, not an
                 // entity key that folded the old (scanned) artist's variants.
                 view.artist_entity_key = None;
+                // Drop the scanned multi-artist credit list: the override is the
+                // display now (a `;`-joined string the editor splits into chips).
+                view.artists.clear();
             }
             MetaField::Album => view.album = Some(Arc::from(value.as_str())),
             MetaField::AlbumArtist => {
                 view.album_artist = Some(Arc::from(value.as_str()));
                 view.album_artist_entity_key = None;
+                view.album_artists.clear();
             }
             MetaField::Year => {
                 if let Some(packed) = packed_year(value) {
@@ -328,7 +332,10 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                     view.disc_no = n;
                 }
             }
-            MetaField::Genre => view.genre = Some(Arc::from(value.as_str())),
+            MetaField::Genre => {
+                view.genre = Some(Arc::from(value.as_str()));
+                view.genres.clear();
+            }
         }
         // A user-set field is no longer path-inferred: clear its provenance bit so
         // the Metadata Manager stops flagging the track for review once the edit is

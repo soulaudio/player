@@ -170,11 +170,23 @@ impl UiField {
     /// The year prefers `original_date` over `release_date`, the same
     /// precedence the rest of the UI uses.
     pub(crate) fn value_of(self, track: &TrackView) -> Option<String> {
+        // Join a multi-value credit/genre list with the editor's separator, so the
+        // chip field shows each value as its own chip. The lists are only filled
+        // for >1 value; a single value falls back to the scalar field.
+        let join_names = |names: Vec<&str>| (!names.is_empty()).then(|| names.join(MULTI_SEP));
         match self {
             UiField::Title => track.title.clone(),
-            UiField::Artist => track.artist.as_deref().map(str::to_string),
+            UiField::Artist => join_names(track.artists.iter().map(|c| c.name.as_ref()).collect())
+                .or_else(|| track.artist.as_deref().map(str::to_string)),
             UiField::Album => track.album.as_deref().map(str::to_string),
-            UiField::AlbumArtist => track.album_artist.as_deref().map(str::to_string),
+            UiField::AlbumArtist => join_names(
+                track
+                    .album_artists
+                    .iter()
+                    .map(|c| c.name.as_ref())
+                    .collect(),
+            )
+            .or_else(|| track.album_artist.as_deref().map(str::to_string)),
             UiField::Year => {
                 let packed = if track.original_date != 0 {
                     track.original_date
@@ -186,7 +198,8 @@ impl UiField {
             }
             UiField::Track => (track.track_no != 0).then(|| track.track_no.to_string()),
             UiField::Disc => (track.disc_no != 0).then(|| track.disc_no.to_string()),
-            UiField::Genre => track.genre.as_deref().map(str::to_string),
+            UiField::Genre => join_names(track.genres.iter().map(|g| g.as_ref()).collect())
+                .or_else(|| track.genre.as_deref().map(str::to_string)),
         }
     }
 

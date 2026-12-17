@@ -480,7 +480,9 @@ pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
 fn album_apply_button(p: &Palette, key: u64, field: UiField, album_count: usize) -> El {
     let bkey = format!("meta-album-apply-{key}-{}", field_slug(field));
     if album_count <= 1 {
-        return el().key(bkey);
+        // An inert, keyless spacer: a single-track album has nothing to propagate
+        // to, so the button's key exists only when the real button does.
+        return el();
     }
     el().key(bkey)
         .role("button")
@@ -2927,6 +2929,271 @@ mod tests {
         assert!(!UiField::Comment.is_multi_value());
         assert!(!UiField::Composer.is_numeric());
         assert!(!UiField::Comment.is_numeric());
+    }
+
+    /// e2e: Tab walks from Title through the text cells into the new Composer and
+    /// Comment fields (skipping the multi-value chip fields), and each can be typed
+    /// and committed by keyboard alone. Driven in the compact (narrow) layout,
+    /// which stacks every field so each cell has an input to focus.
+    #[test]
+    fn tab_reaches_and_edits_composer_and_comment() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        use rune::{Key, KeyEvent, Mods};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        // Narrow window -> compact layout, where every field (incl. the EXTRA ones)
+        // renders as a stacked cell.
+        let mut rt = Runtime::new(s, test_view, (480.0, 900.0), env());
+        rt.frame(0.0);
+        let tab = |rt: &mut Runtime<State>| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        // Title -> Album -> Year -> Track -> Disc -> Composer (five Tabs; the
+        // multi-value Artist is skipped along the way).
+        click(&mut rt, "meta-edit-1-title");
+        for _ in 0..5 {
+            tab(&mut rt);
+        }
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Composer)),
+            "Tab reaches the Composer cell"
+        );
+        rt.state.metadata_edit_buf = rune::TextEdit::new("Johann Sebastian Bach");
+        tab(&mut rt);
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Comment)),
+            "Tab commits Composer and lands on Comment"
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Composer),
+            Some("Johann Sebastian Bach"),
+            "the typed composer committed on the way out"
+        );
+        rt.state.metadata_edit_buf = rune::TextEdit::new("Remastered for audiophiles");
+        commit_meta_edit(&mut rt.state);
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Comment),
+            Some("Remastered for audiophiles")
+        );
+    }
+
+    /// The per-field "apply to album" disc button renders in a multi-track album's
+    /// detail but NOT for a single-track album (keyless inert spacer there). The
+    /// propagation itself is covered by
+    /// `apply_field_to_album_propagates_within_the_album_only`.
+    #[test]
+    fn apply_to_album_button_shows_only_for_a_multi_track_album() {
+        use crate::metadata_manager::MetadataMode;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        // Multi-track album: the button is present.
+        let mut multi = open_with(vec![
+            inferred_track(1, "One", "Shared", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Shared", field_bits::TITLE, 3 << shift),
+        ]);
+        multi.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        multi.metadata_mgr.expanded.insert(1);
+        let mut rt = Runtime::new(multi, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("meta-album-apply-1-albumartist").is_some(),
+            "the apply-to-album button renders for a multi-track album"
+        );
+        // Single-track album: no button (the slot is a keyless spacer).
+        let mut solo = open_with(vec![inferred_track(
+            1,
+            "Alone",
+            "Solo Album",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        solo.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        solo.metadata_mgr.expanded.insert(1);
+        let mut rt2 = Runtime::new(solo, test_view, (1200.0, 800.0), env());
+        rt2.frame(0.0);
+        assert!(
+            rt2.find("meta-album-apply-1-albumartist").is_none(),
+            "no apply-to-album button for a one-track album"
+        );
+    }
+
+    /// A manual edit made in All-tracks survives a round-trip through the Needs-
+    /// review tab (the override map is mode-independent).
+    #[test]
+    fn switching_modes_preserves_a_manual_edit() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr
+            .set_manual(1, UiField::Title, "Edited Title".into());
+        s.metadata_mgr.set_mode(MetadataMode::Review);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        assert_eq!(
+            s.metadata_mgr.manual_value(1, UiField::Title),
+            Some("Edited Title"),
+            "the edit survives a mode round-trip"
+        );
+    }
+
+    /// e2e: a search term filters the All-tracks list to matching rows only.
+    #[test]
+    fn search_filters_the_all_tracks_rows() {
+        use crate::metadata_manager::MetadataMode;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "Apple Song", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Banana Tune", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        // Pre-set the query before the Runtime so the first render is filtered (a
+        // mid-test `state.x =` would not re-render).
+        s.metadata_search = rune::TextEdit::new("Banana");
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("meta-file-2").is_some(),
+            "the matching track is shown"
+        );
+        assert!(
+            rt.find("meta-file-1").is_none(),
+            "the non-matching track is filtered out"
+        );
+    }
+
+    /// e2e: a manual composer edit (no path-inferred guess) is pending and an
+    /// Overlay Apply writes it, reporting one applied track.
+    #[test]
+    fn applying_a_manual_composer_edit_writes_it() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let _cfg = crate::config::use_test_config_dir();
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Known",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr
+            .set_manual(1, UiField::Composer, "Johann Sebastian Bach".into());
+        assert!(
+            s.metadata_mgr.has_pending_edits(),
+            "the manual composer edit is pending"
+        );
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        click(&mut rt, "metadata-apply");
+        let report = rt
+            .state
+            .metadata_mgr
+            .last_report
+            .as_ref()
+            .expect("an Overlay apply reports inline");
+        assert!(report.applied >= 1, "the composer edit was written");
+    }
+
+    /// e2e: Tab does not leave a cell whose numeric value is invalid (the editor
+    /// stays open so the user fixes it), matching Enter's behaviour.
+    #[test]
+    fn tab_is_blocked_by_an_invalid_numeric() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        use rune::{Key, KeyEvent, Mods};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let mut rt = Runtime::new(s, test_view, (480.0, 900.0), env());
+        rt.frame(0.0);
+        let tab = |rt: &mut Runtime<State>| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        // Title -> Album -> Year.
+        click(&mut rt, "meta-edit-1-title");
+        tab(&mut rt);
+        tab(&mut rt);
+        assert_eq!(rt.state.metadata_mgr.editing, Some((1, UiField::Year)));
+        // A five-digit year is invalid; Tab must not advance past it.
+        rt.state.metadata_edit_buf = rune::TextEdit::new("99999");
+        tab(&mut rt);
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Year)),
+            "Tab is blocked while the year is invalid"
+        );
+    }
+
+    /// e2e: the All-tracks bulk bar's "Set artist" writes the typed value to every
+    /// selected track at once (the selection survives for setting another field).
+    #[test]
+    fn bulk_set_field_writes_to_every_selected_track() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(3, "Three", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        // Select tracks 1 and 2 (leave 3 unselected); pre-set the bulk value.
+        s.metadata_mgr.toggle_selected(1);
+        s.metadata_mgr.toggle_selected(2);
+        s.metadata_bulk_buf = rune::TextEdit::new("The Collective");
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("metadata-bulk-bar").is_some(),
+            "the bulk bar shows while tracks are selected"
+        );
+        click(&mut rt, "meta-bulk-set-artist");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Artist),
+            Some("The Collective")
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(2, UiField::Artist),
+            Some("The Collective")
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(3, UiField::Artist),
+            None,
+            "an unselected track is untouched"
+        );
     }
 
     /// Applying a field to the album writes this track's value to every track in

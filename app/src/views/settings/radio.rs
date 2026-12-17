@@ -20,6 +20,7 @@ pub(super) fn radio_card(s: &State, p: &Palette) -> El {
             t!("settings.radio.enable").to_string(),
             t!("settings.radio.enableDesc").to_string(),
             s.radio_autoplay,
+            true,
             |s: &mut State| crate::set_radio_autoplay(s, !s.radio_autoplay),
             p,
         ))

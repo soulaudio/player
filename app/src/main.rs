@@ -853,6 +853,77 @@ fn note_home_genre_build() {
     HOME_GENRE_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::recently_played_albums`] rebuilds (cache MISSes), so a test can
+    /// assert the Home "Recently played" shelf's O(albums) by-key map is memoized by
+    /// `(library_fingerprint, history length, limit)` rather than rebuilt every frame. Mirrors
+    /// [`HOME_PICK_BUILDS`].
+    static RECENTLY_PLAYED_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::recently_played_albums`] rebuilds since process start. Test-only probe
+/// for the "memoized, not rebuilt every frame" assertion.
+#[cfg(test)]
+pub(crate) fn recently_played_build_count() -> u32 {
+    RECENTLY_PLAYED_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the recently-played-albums rebuild probe from inside [`State::recently_played_albums`]'s
+/// cache-miss arm.
+#[inline]
+fn note_recently_played_build() {
+    #[cfg(test)]
+    RECENTLY_PLAYED_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::artist_discography_classified`] rebuilds (cache MISSes), so a test
+    /// can assert the artist-detail own/appears partition + release-type bucket split is memoized
+    /// by `(artists_fingerprint, artist, album-year source)` rather than re-run every frame.
+    /// Mirrors [`RECENTLY_PLAYED_BUILDS`].
+    static ARTIST_DISCO_CLASSIFIED_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::artist_discography_classified`] rebuilds since process start. Test-only
+/// probe for the "classified once, not re-partitioned every frame" assertion.
+#[cfg(test)]
+pub(crate) fn artist_discography_classified_build_count() -> u32 {
+    ARTIST_DISCO_CLASSIFIED_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the artist-discography classification rebuild probe from inside
+/// [`State::artist_discography_classified`]'s cache-miss arm.
+#[inline]
+fn note_artist_disco_classified_build() {
+    #[cfg(test)]
+    ARTIST_DISCO_CLASSIFIED_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual [`State::artist_index_by_name`] MAP rebuilds (cache MISSes), so a test can
+    /// assert the artist-name index is built once per `artists_fingerprint` rather than rebuilt per
+    /// lookup (the Now Playing "More from artist" strip otherwise re-scanned every artist every
+    /// animated frame). Mirrors [`RECENTLY_PLAYED_BUILDS`].
+    static ARTIST_NAME_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of [`State::artist_index_by_name`] map rebuilds since process start. Test-only probe.
+#[cfg(test)]
+pub(crate) fn artist_name_index_build_count() -> u32 {
+    ARTIST_NAME_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Bump the artist-name-index rebuild probe from inside [`State::artist_index_by_name`]'s
+/// cache-miss arm.
+#[inline]
+fn note_artist_name_index_build() {
+    #[cfg(test)]
+    ARTIST_NAME_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
 struct State {
     /// Read by the view's command handlers (click-to-play, transport).
     host: PlayerHandle,
@@ -867,6 +938,14 @@ struct State {
     /// frame after a change.
     albums_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::albums::Album]>)>>,
     artists_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[views::artists::Artist]>)>>,
+    /// Artist name -> index into [`grouped_artists`](State::grouped_artists), memoized by
+    /// `artists_fingerprint` so an exact-name lookup is O(1) instead of an O(artists) linear scan.
+    /// The Now Playing "More from artist" strip resolved its artist with `.iter().find(name)` EVERY
+    /// frame, and that page re-renders ~60 Hz while playing (poll-driven crossfade + playhead), so
+    /// the scan ran per animated frame over every artist. Built once per library/credit-view change.
+    #[allow(clippy::type_complexity)]
+    artist_name_index_cache:
+        std::cell::RefCell<Option<(u64, std::rc::Rc<std::collections::HashMap<String, usize>>)>>,
     /// The artist-detail page's FALLBACK resolution (see [`State::resolved_artist_fallback`]):
     /// an artist SYNTHESIZED from the library for an `open_artist` name that matches no grid
     /// group, memoized by `(artists_fingerprint, name)` so the O(library) scan runs once per
@@ -889,6 +968,23 @@ struct State {
             String,
             crate::config::AlbumYearSource,
             std::rc::Rc<[views::albums::Album]>,
+        )>,
+    >,
+    /// The open Artist detail page's discography CLASSIFICATION, memoized by the same
+    /// `(artists_fingerprint, artist name, album-year source)` key as [`artist_discography_cache`].
+    /// The page otherwise re-ran, EVERY frame, the own/appears partition (each
+    /// [`views::artists::is_album_artist_of`] allocating a `Vec<String>` of attribution names) and
+    /// the release-type bucket split ([`views::artists::album_bucket`]) over the whole discography;
+    /// a prolific artist / "Various Artists" (hundreds of albums) churned those allocations on
+    /// every repaint. Cached as INDICES into the shared discography `Rc`, so the page reads a cheap
+    /// `Rc` clone and resolves the slices with pointer pushes.
+    #[allow(clippy::type_complexity)]
+    artist_discography_classified_cache: std::cell::RefCell<
+        Option<(
+            u64,
+            String,
+            crate::config::AlbumYearSource,
+            std::rc::Rc<views::artists::ClassifiedDiscography>,
         )>,
     >,
     /// The open album page's content (members, disc sections, play list),
@@ -932,6 +1028,25 @@ struct State {
     /// built a million-element index Vec per frame even with no query. Recomputed
     /// only when the library or the query changes.
     visible_tracks_cache: std::cell::RefCell<Option<(u64, String, VisibleTracks)>>,
+    /// Cold-first-paint skeleton gate for the Tracks landing page (the default route). The page
+    /// builds ~20 rich rows synchronously on first paint; on a cold launch or after a rescan that
+    /// is a visible stall before any row appears. `tracks_warm_fp` holds the STRUCTURAL
+    /// fingerprint ([`State::structural_fingerprint`], ids/album-keys/len, NOT loudness) the real
+    /// rows have painted for; while it does not match, the page paints a cheap row skeleton and
+    /// fills in a frame later. Keyed on the STRUCTURAL fingerprint so the ~2.5 Hz loudness/DR sweep
+    /// (which only lands `loudness.dr`) never re-triggers the skeleton while the page is open, and
+    /// suppressed entirely during a scan so streaming partials are never hidden.
+    /// `tracks_skeleton_shown_for` records the fingerprint the skeleton last painted for, so
+    /// [`State::settle_tracks_skeleton`] flips to real only once the skeleton has actually shown.
+    tracks_warm_fp: std::cell::Cell<Option<u64>>,
+    tracks_skeleton_shown_for: std::cell::Cell<Option<u64>>,
+    /// The Home "Recently played" shelf's albums, memoized by `(library_fingerprint, history
+    /// length, limit)`. The shelf otherwise rebuilt an O(albums) album->index by-key map EVERY
+    /// frame Home was visible (the default landing route). Recomputed only when the library,
+    /// the play history, or the requested count changes. See [`State::recently_played_albums`].
+    #[allow(clippy::type_complexity)]
+    recently_played_cache:
+        std::cell::RefCell<Option<(u64, usize, usize, std::rc::Rc<[views::albums::Album]>)>>,
     /// The open Genre detail page's filtered track list `(library indices, ids)`,
     /// memoized by (library fingerprint, genre name, lowercased query). The genre
     /// detail otherwise re-filtered and re-collected the genre's whole id list EVERY
@@ -1975,9 +2090,11 @@ impl State {
             library,
             albums_cache: std::cell::RefCell::new(None),
             artists_cache: std::cell::RefCell::new(None),
+            artist_name_index_cache: std::cell::RefCell::new(None),
             artist_fallback_cache: std::cell::RefCell::new(None),
             genres_cache: std::cell::RefCell::new(None),
             artist_discography_cache: std::cell::RefCell::new(None),
+            artist_discography_classified_cache: std::cell::RefCell::new(None),
             album_page_cache: std::cell::RefCell::new(None),
             scan_model_cache: std::cell::RefCell::new(None),
             scan_model_async_cache: std::cell::RefCell::new(None),
@@ -1986,6 +2103,9 @@ impl State {
             warmer: warm::Warmer::new(),
             track_index_cache: std::cell::RefCell::new(None),
             visible_tracks_cache: std::cell::RefCell::new(None),
+            tracks_warm_fp: std::cell::Cell::new(None),
+            tracks_skeleton_shown_for: std::cell::Cell::new(None),
+            recently_played_cache: std::cell::RefCell::new(None),
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
             visible_albums_cache: std::cell::RefCell::new(None),
             album_genre_set_cache: std::cell::RefCell::new(None),
@@ -2302,6 +2422,91 @@ impl State {
                 .hash(&mut h);
         }
         h.finish()
+    }
+
+    /// Like [`library_fingerprint`](Self::library_fingerprint) but WITHOUT the loudness term: a
+    /// fingerprint of the library's STRUCTURE (length + sampled id + album key) that is stable
+    /// across a background loudness/DR sweep, which only lands `loudness.dr` values. Gates the
+    /// cold-Tracks skeleton so the sweep (which moves the full fingerprint ~2.5 Hz) never
+    /// re-triggers the skeleton while the page is open; only a genuine library change (launch,
+    /// rescan, add/remove source) moves it.
+    pub(crate) fn structural_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let lib = &self.library;
+        lib.len().hash(&mut h);
+        let n = lib.len();
+        if n > 0 {
+            let step = (n / 16).max(1);
+            let mut i = 0;
+            while i < n {
+                lib[i].id.hash(&mut h);
+                lib[i].album_key.hash(&mut h);
+                i += step;
+            }
+            lib[n - 1].id.hash(&mut h);
+            lib[n - 1].album_key.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Whether a scan (a fresh source add, a rescan, a streaming fill) is in flight. While one is,
+    /// the Tracks page shows its real (progressively-growing) rows rather than a cold skeleton, so
+    /// the streaming partials stay visible instead of being hidden behind placeholder tiles.
+    fn tracks_scan_in_flight(&self) -> bool {
+        self.scan_progress.is_some() || !self.scanning_sources.is_empty()
+    }
+
+    /// Whether the Tracks landing page should paint its real rows (`true`) or a cheap cold-load
+    /// skeleton (`false`). Real when the library is empty (the page shows its own empty state),
+    /// while a scan streams partials, or once the real rows have painted for the current
+    /// [`structural_fingerprint`](Self::structural_fingerprint). On a cold result it records that
+    /// the skeleton is being shown (via interior mutability through `&self`, like the memo caches)
+    /// so [`settle_tracks_skeleton`](Self::settle_tracks_skeleton) can later flip it to real.
+    pub(crate) fn tracks_body_ready(&self) -> bool {
+        // Unwired warmer = headless test / command handler: build the real rows synchronously, as
+        // the browse-grid skeletons do when the warmer is not wired, so only the running app (and
+        // the benches) take the cold skeleton path. Empty library shows its own empty state; a scan
+        // keeps the streaming partials visible. A client-side loudness sort re-orders the library
+        // every sweep tick (so the structural fingerprint, sampled by position, moves ~2.5 Hz) -
+        // suppress the skeleton then so it never flashes; it is a non-default session toggle, off
+        // on launch where the cold skeleton matters.
+        if !self.warmer.is_wired()
+            || self.library.is_empty()
+            || self.tracks_scan_in_flight()
+            || self.loudness_sort.is_some()
+        {
+            return true;
+        }
+        let fp = self.structural_fingerprint();
+        if self.tracks_warm_fp.get() == Some(fp) {
+            return true;
+        }
+        self.tracks_skeleton_shown_for.set(Some(fp));
+        false
+    }
+
+    /// Advance the cold-Tracks skeleton toward the real rows, called each frame from the poll
+    /// while on the Tracks route. Returns whether the page still needs another frame (so the poll
+    /// schedules a repaint): `true` while a skeleton is pending or has just flipped to real,
+    /// `false` once the real rows are warm. Flips to real only AFTER the skeleton has painted for
+    /// the current structural fingerprint, so the instant skeleton is never skipped.
+    pub(crate) fn settle_tracks_skeleton(&self) -> bool {
+        if !self.warmer.is_wired()
+            || self.library.is_empty()
+            || self.tracks_scan_in_flight()
+            || self.loudness_sort.is_some()
+        {
+            return false;
+        }
+        let fp = self.structural_fingerprint();
+        if self.tracks_warm_fp.get() == Some(fp) {
+            return false;
+        }
+        if self.tracks_skeleton_shown_for.get() == Some(fp) {
+            self.tracks_warm_fp.set(Some(fp));
+        }
+        true
     }
 
     /// The fingerprint that keys every ARTIST memo (grid grouping, discography,
@@ -2639,6 +2844,18 @@ impl State {
                         *self.artists_cache.borrow_mut() = Some((fp, rc));
                     }
                 }
+                warm::WarmResult::Genres { fp, genres } => {
+                    let cur = self.library_fingerprint();
+                    let stale = self
+                        .genres_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|(cfp, _)| *cfp != cur);
+                    if fp == cur || stale {
+                        let rc: std::rc::Rc<[views::genres::Genre]> = genres.into();
+                        *self.genres_cache.borrow_mut() = Some((fp, rc));
+                    }
+                }
                 warm::WarmResult::Playlist {
                     lib_fp,
                     id,
@@ -2920,6 +3137,61 @@ impl State {
         disc
     }
 
+    /// The open Artist detail page's discography CLASSIFICATION: the own/appears partition and
+    /// the own-bucket (Albums / Singles&EPs / Compilations) split, as INDICES into the shared
+    /// discography `Rc`, memoized by `(artists_fingerprint, artist, album-year source)`. The page
+    /// otherwise re-ran the whole O(discography) partition ([`views::artists::is_album_artist_of`],
+    /// each allocating a name `Vec`) and bucket split ([`views::artists::album_bucket`]) EVERY
+    /// frame; this recomputes only when the library, the open artist, or the year source changes,
+    /// and the page reads a cheap `Rc` clone.
+    pub(crate) fn artist_discography_classified(
+        &self,
+        artist: &str,
+        ids: &[u32],
+        src: crate::config::AlbumYearSource,
+    ) -> std::rc::Rc<views::artists::ClassifiedDiscography> {
+        let fp = self.artists_fingerprint();
+        if let Some((cfp, ca, cs, c)) = self.artist_discography_classified_cache.borrow().as_ref()
+            && *cfp == fp
+            && ca == artist
+            && *cs == src
+        {
+            return c.clone();
+        }
+        note_artist_disco_classified_build();
+        // The discography itself is memoized (this is a cache hit after the detail page's own
+        // `artist_discography` call this frame); the classification holds that same `Rc`.
+        let disc = self.artist_discography(artist, ids, src);
+        let mut own = Vec::new();
+        let mut appears = Vec::new();
+        for (i, alb) in disc.iter().enumerate() {
+            if views::artists::is_album_artist_of(self, alb, artist) {
+                own.push(i);
+            } else {
+                appears.push(i);
+            }
+        }
+        let (mut own_albums, mut own_singles, mut own_comps) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in &own {
+            match views::artists::album_bucket(self, &disc[i]) {
+                views::artists::DiscBucket::Albums => own_albums.push(i),
+                views::artists::DiscBucket::SinglesEps => own_singles.push(i),
+                views::artists::DiscBucket::Compilations => own_comps.push(i),
+            }
+        }
+        let classified = std::rc::Rc::new(views::artists::ClassifiedDiscography {
+            disc,
+            own,
+            appears,
+            own_albums,
+            own_singles,
+            own_comps,
+        });
+        *self.artist_discography_classified_cache.borrow_mut() =
+            Some((fp, artist.to_string(), src, classified.clone()));
+        classified
+    }
+
     /// The library grouped into artists, memoized like [`grouped_albums`].
     pub(crate) fn grouped_artists(&self) -> std::rc::Rc<[views::artists::Artist]> {
         let fp = self.artists_fingerprint();
@@ -2932,6 +3204,31 @@ impl State {
             views::artists::group_artists(&self.library, self.artist_credit_view).into();
         *self.artists_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The index into [`grouped_artists`](Self::grouped_artists) of the artist whose display name
+    /// is exactly `name`, or `None`. Backed by an artist-name index memoized by
+    /// `artists_fingerprint` (see `artist_name_index_cache`), so a repeated exact-name lookup is
+    /// O(1) rather than an O(artists) `.iter().find()` scan. Used by the Now Playing "More from
+    /// artist" strip, which resolves its artist every (poll-driven, ~60 Hz) frame.
+    pub(crate) fn artist_index_by_name(&self, name: &str) -> Option<usize> {
+        let fp = self.artists_fingerprint();
+        if let Some((cfp, map)) = self.artist_name_index_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return map.get(name).copied();
+        }
+        note_artist_name_index_build();
+        let artists = self.grouped_artists();
+        let map: std::collections::HashMap<String, usize> = artists
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.clone(), i))
+            .collect();
+        let rc = std::rc::Rc::new(map);
+        let idx = rc.get(name).copied();
+        *self.artist_name_index_cache.borrow_mut() = Some((fp, rc));
+        idx
     }
 
     /// The artist-detail page's fallback resolver: an [`Artist`](views::artists::Artist)
@@ -2969,6 +3266,30 @@ impl State {
             views::genres::group_genres(&self.library).into();
         *self.genres_cache.borrow_mut() = Some((fp, grouped.clone()));
         grouped
+    }
+
+    /// The genre grouping if READY, else `None` after scheduling the off-thread build, exactly
+    /// mirroring [`grouped_albums_ready`](Self::grouped_albums_ready). The Home/Genres/Genre
+    /// render paths otherwise ran the synchronous O(library) [`grouped_genres`](Self::grouped_genres)
+    /// on the UI thread (a cold-nav freeze, and a re-freeze after every loudness-sweep tick, which
+    /// moves the fingerprint). Wired -> schedule the build off-thread + stale-while-revalidate;
+    /// unwired (headless tests / command handlers) -> build synchronously.
+    pub(crate) fn grouped_genres_ready(&self) -> Option<std::rc::Rc<[views::genres::Genre]>> {
+        let fp = self.library_fingerprint();
+        if let Some((cfp, rc)) = self.genres_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return Some(rc.clone());
+        }
+        if !self.warmer.is_wired() {
+            return Some(self.grouped_genres());
+        }
+        self.warmer
+            .ensure_genres(fp, self.library_arc(), self.app_handle.clone());
+        self.genres_cache
+            .borrow()
+            .as_ref()
+            .map(|(_, rc)| rc.clone())
     }
 
     /// A memoized `track id -> library index` map, rebuilt only when the library
@@ -3021,6 +3342,46 @@ impl State {
         let vt: VisibleTracks = (vis, ids);
         *self.visible_tracks_cache.borrow_mut() = Some((fp, q.to_string(), vt.clone()));
         vt
+    }
+
+    /// Fold a landed background loudness/DR sweep into the library (throttled to ~2.5 Hz),
+    /// re-applying any active loudness sort, then EAGERLY re-warm the fingerprint-keyed
+    /// caches the browse pages read synchronously.
+    ///
+    /// A full-library sweep sets `loudness_dirty` every tick, and each refresh re-fetches
+    /// the library (an O(library) `views_by` Vec whose fingerprint moves because the sampled
+    /// tracks now carry DR), which invalidates every fingerprint-keyed cache. Previously
+    /// nothing re-warmed them, so the FIRST Albums/Artists/Tracks nav after each sweep tick
+    /// paid the O(library) rebuild (`library_arc`, the no-search `visible_tracks` index)
+    /// synchronously on the UI thread, which is the "usually instant but sometimes lags while
+    /// analysis runs" navigation stutter. Doing the re-warm HERE moves those rebuilds OFF the
+    /// nav path: the next nav is a cache hit. The album/artist regroup stays async via
+    /// [`prewarm_browse`] + the warmer's stale-while-revalidate, so the grid paints instantly
+    /// and the DR badges fill in when the off-thread build lands (nothing blocks the nav).
+    ///
+    /// The `library_arc`/`visible_tracks` calls are cheap no-ops when the fingerprint did not
+    /// actually move (loudness landed on a track outside the ~16-sample set).
+    pub(crate) fn refresh_loudness_if_dirty(&mut self) {
+        if !self.loudness_dirty
+            || !self
+                .loudness_last_refresh
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        self.library = self.host.views_by(self.sort_axis);
+        // Re-apply an active loudness sort so freshly-analyzed tracks slot into their place
+        // (and drop out of the un-analyzed tail) as values land.
+        if let Some(key) = self.loudness_sort {
+            sort_by_loudness(&mut self.library, key);
+        }
+        self.loudness_dirty = false;
+        self.loudness_last_refresh = Some(std::time::Instant::now());
+        // Pre-warm the caches a nav reads synchronously (off the nav path), and schedule the
+        // off-thread browse regroup so the DR badges fill in without blocking the grid.
+        let _ = self.library_arc();
+        let _ = self.visible_tracks("");
+        prewarm_browse(self);
     }
 
     /// The open Genre detail page's track list as aligned `(library indices, ids)`,
@@ -3386,6 +3747,19 @@ impl State {
         let Some(albums) = self.grouped_albums_ready() else {
             return Vec::new();
         };
+        // Memoize by (library, play history, requested count): the O(albums) by-key map + the
+        // newest-slice scan below otherwise ran every frame on the Home shelf. The history
+        // LENGTH is a cheap change signal (a new play appends an event).
+        let fp = self.library_fingerprint();
+        let hist_len = self.history.history().events().len();
+        if let Some((cfp, chl, cl, rc)) = self.recently_played_cache.borrow().as_ref()
+            && *cfp == fp
+            && *chl == hist_len
+            && *cl == limit
+        {
+            return rc.to_vec();
+        }
+        note_recently_played_build();
         let by_key: std::collections::HashMap<u32, usize> =
             albums.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
         let mut seen = std::collections::HashSet::new();
@@ -3410,7 +3784,9 @@ impl State {
                 out.push(albums[idx].clone());
             }
         }
-        out
+        let rc: std::rc::Rc<[views::albums::Album]> = out.into();
+        *self.recently_played_cache.borrow_mut() = Some((fp, hist_len, limit, rc.clone()));
+        rc.to_vec()
     }
 
     /// Tracks ranked by lifetime play count, resolved to current library
@@ -3526,26 +3902,10 @@ impl State {
                 macos_menu::sync(self);
                 // Background loudness sweep progress, for the Settings "Analyzing N" line.
                 self.analysis_pending = t.analysis_pending;
-                // Fresh loudness analysis arrived since the last tick: re-fetch the library so the
-                // loudness/DR column fills in. A full-library sweep sets `loudness_dirty` EVERY
-                // tick, and the re-fetch is O(library) (a `views_by` Vec + the fingerprint moves, so
-                // every grouping/snapshot cache rebuilds), so throttle it to ~2.5 Hz rather than
-                // running it 8x/sec for the whole sweep. The dirty flag stays set until the throttle
-                // window opens, so no analyzed result is dropped, only coalesced.
-                if self.loudness_dirty
-                    && self
-                        .loudness_last_refresh
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
-                {
-                    self.library = self.host.views_by(self.sort_axis);
-                    // Re-apply an active loudness sort so freshly-analyzed tracks slot into
-                    // their place (and drop out of the un-analyzed tail) as values land.
-                    if let Some(key) = self.loudness_sort {
-                        sort_by_loudness(&mut self.library, key);
-                    }
-                    self.loudness_dirty = false;
-                    self.loudness_last_refresh = Some(std::time::Instant::now());
-                }
+                // Fold any freshly-analyzed loudness into the library (throttled), and pre-warm the
+                // fingerprint-keyed caches so a nav during the sweep stays a warm cache hit rather
+                // than paying an O(library) rebuild on the UI thread. See `refresh_loudness_if_dirty`.
+                self.refresh_loudness_if_dirty();
                 // The genre-discovery section's own ~3-minute auto-rotate (Task 2),
                 // independent of the manual refresh control's `home_seed`: the first
                 // tick only stamps the clock (nothing to compare against yet); every
@@ -4882,6 +5242,7 @@ fn prewarm_browse(s: &State) {
     }
     let _ = s.grouped_albums_ready();
     let _ = s.grouped_artists_ready();
+    let _ = s.grouped_genres_ready();
 }
 
 /// Default failure handler for a background scan: record it. Most scans (a Sources

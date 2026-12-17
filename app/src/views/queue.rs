@@ -145,7 +145,13 @@ fn build_model(s: &State, top_anchored: bool) -> Vec<Row> {
             // OLDEST-played first (projected from position, so it un-greys on rewind). Show
             // in that order so the list reads as a forward timeline down into "Up next".
             // Keyed by natural position (stable, unique per context track).
-            for &(id, pos) in &s.previously_played {
+            //
+            // Cap the band at CONTEXT_CAP like the context band: a deep fully-played context
+            // would otherwise build an O(previously_played) model every frame. Keep the MOST
+            // RECENT entries (the tail, nearest the current track); the older head is dropped
+            // (who scrolls 150 played tracks back), bounding the per-frame build.
+            let hidden = s.previously_played.len().saturating_sub(CONTEXT_CAP);
+            for &(id, pos) in s.previously_played.iter().skip(hidden) {
                 rows.push(Row::History { id, pos, h: pos });
             }
         }
@@ -1355,6 +1361,25 @@ mod tests {
             .filter(|r| matches!(r, Row::Context { .. }))
             .count();
         assert_eq!(context_rows, CONTEXT_CAP);
+    }
+
+    #[test]
+    fn a_deep_played_history_caps_the_history_band() {
+        // A long, fully-played context: `previously_played` carries far more than CONTEXT_CAP
+        // entries. The NowPlaying page builds the history band every frame, so an uncapped band
+        // is an O(previously_played) model build per frame; cap it like the context band.
+        let mut s = queue_state();
+        s.previously_played = (0..(CONTEXT_CAP as u32 + 50)).map(|p| (p, p)).collect();
+        s.now_playing_id = Some(9_999);
+        let model = build_model(&s, true); // page (top-anchored) builds the history band
+        let history_rows = model
+            .iter()
+            .filter(|r| matches!(r, Row::History { .. }))
+            .count();
+        assert!(
+            history_rows <= CONTEXT_CAP,
+            "the history band is capped so a deep played-history stays bounded, got {history_rows}",
+        );
     }
 
     /// A live radio collapses the two upcoming bands into ONE "Radio" list: no separate

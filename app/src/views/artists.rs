@@ -544,14 +544,15 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .padding(space::PANE);
     };
 
-    // The artist's discography (its tracks grouped into albums, chronologically
-    // sorted), MEMOIZED by (library fingerprint, artist, year source) so it is not
-    // re-cloned and re-grouped every frame (see `State::artist_discography`); the
-    // sections below index the cached `Rc`.
-    let discography = s.artist_discography(&artist.name, &artist.ids, s.album_year);
+    // The artist's discography (its tracks grouped into albums, chronologically sorted) ALREADY
+    // partitioned into own/appears and split into release-type buckets, all MEMOIZED by (library
+    // fingerprint, artist, year source) so the grouping AND the classification run once per change
+    // rather than every frame (see `State::artist_discography_classified`); the sections below
+    // index the cached `Rc` via pointer pushes, allocating no attribution-name vecs per repaint.
+    let classified = s.artist_discography_classified(&artist.name, &artist.ids, s.album_year);
     let meta = format!(
         "{} · {}",
-        crate::views::library::albums_label(discography.len()),
+        crate::views::library::albums_label(classified.disc.len()),
         crate::views::library::tracks_label(artist.ids.len())
     );
     // A user-uploaded custom avatar (the old app's "Edit Artwork") wins over the
@@ -683,15 +684,22 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             .child(icon(glyph, 18.0).color(if active { p.fg } else { p.text_secondary }))
             .on_press(move |st: &mut State| st.discography_list = want_list)
     };
-    // Split the discography (BEFORE the header, so its title can adapt): albums where
-    // this artist is a product-level (album-artist) main stay under Discography; albums
-    // where they appear only through track-level credits (features, compilation tracks)
-    // move to "Appears On", matching the Spotify/Roon master rule. A collab album (two
-    // album-artists) is in both artists' discographies. Partition keeps the chronological
-    // order from `discography_of`; the grid/list toggle in the header drives both.
-    let (own, appears): (Vec<&Album>, Vec<&Album>) = discography
+    // The own/appears split (computed once in `artist_discography_classified`, read here as
+    // indices): albums where this artist is a product-level (album-artist) main stay under
+    // Discography; albums where they appear only through track-level credits (features,
+    // compilation tracks) move to "Appears On", matching the Spotify/Roon master rule. A collab
+    // album (two album-artists) is in both artists' discographies. The partition keeps the
+    // chronological order from `discography_of`; the grid/list toggle in the header drives both.
+    let own: Vec<&Album> = classified
+        .own
         .iter()
-        .partition(|alb| is_album_artist_of(s, alb, &artist.name));
+        .map(|&i| &classified.disc[i])
+        .collect();
+    let appears: Vec<&Album> = classified
+        .appears
+        .iter()
+        .map(|&i| &classified.disc[i])
+        .collect();
     // A guest-only artist (no own albums) gets an "Appears On" titled section directly,
     // rather than an empty "Discography" header above the appearances.
     let only_appears = own.is_empty() && !appears.is_empty();
@@ -723,20 +731,25 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 
     let mut disc = col().key("artist-discography").gap(space::SM).child(header);
     if !own.is_empty() {
-        // Sub-bucket the Discography by release type (Albums / Singles & EPs /
-        // Compilations), preserving the chronological order within each. Labels show only
-        // when more than one bucket is non-empty, so an artist with only albums keeps a
-        // clean single list under the Discography header.
-        let mut albums_b: Vec<&Album> = Vec::new();
-        let mut singles_b: Vec<&Album> = Vec::new();
-        let mut comps_b: Vec<&Album> = Vec::new();
-        for &alb in &own {
-            match album_bucket(s, alb) {
-                DiscBucket::Albums => albums_b.push(alb),
-                DiscBucket::SinglesEps => singles_b.push(alb),
-                DiscBucket::Compilations => comps_b.push(alb),
-            }
-        }
+        // The Discography sub-buckets by release type (Albums / Singles & EPs / Compilations),
+        // also classified once and read here as indices, preserving the chronological order within
+        // each. Labels show only when more than one bucket is non-empty, so an artist with only
+        // albums keeps a clean single list under the Discography header.
+        let albums_b: Vec<&Album> = classified
+            .own_albums
+            .iter()
+            .map(|&i| &classified.disc[i])
+            .collect();
+        let singles_b: Vec<&Album> = classified
+            .own_singles
+            .iter()
+            .map(|&i| &classified.disc[i])
+            .collect();
+        let comps_b: Vec<&Album> = classified
+            .own_comps
+            .iter()
+            .map(|&i| &classified.disc[i])
+            .collect();
         let buckets: [(&str, &str, &[&Album]); 3] = [
             ("artist-disc-albums", "artist.bucketAlbums", &albums_b),
             ("artist-disc-singles", "artist.bucketSinglesEps", &singles_b),
@@ -828,7 +841,7 @@ pub fn artist_detail(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
 /// with two album-artists is `true` for both (first-class in each discography); a feature
 /// or compilation track is `false` for the guest (it lands under Appears On). Uses the
 /// grouping's own album-level attribution (`attribution_names(_, ArtistCreditView::Main)`).
-fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
+pub(crate) fn is_album_artist_of(s: &State, alb: &Album, artist_name: &str) -> bool {
     alb.ids
         .first()
         .and_then(|id| s.track(*id))
@@ -858,7 +871,7 @@ fn collab_label(s: &State, alb: &Album, artist_name: &str) -> Option<String> {
 
 /// Which release-type section a Discography album belongs to (Spotify/Roon convention).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DiscBucket {
+pub(crate) enum DiscBucket {
     /// A full-length release: 7+ tracks or over 30 minutes.
     Albums,
     /// A short release: at most 6 tracks AND at most 30 minutes.
@@ -866,6 +879,26 @@ enum DiscBucket {
     /// Flagged a compilation (the artist's own compilation / greatest-hits, NOT a
     /// various-artists album they merely appear on - those are in Appears On).
     Compilations,
+}
+
+/// The artist discography pre-classified ONCE per `(artists_fingerprint, artist, year-source)`
+/// by [`crate::State::artist_discography_classified`], as INDICES into `disc`. The artist
+/// detail page otherwise re-ran the O(discography) own/appears partition (each
+/// [`is_album_artist_of`] allocating a `Vec<String>` via `attribution_names`) and the
+/// own-bucket split ([`album_bucket`]) EVERY frame; this pays that once per library/artist
+/// change. A prolific artist / "Various Artists" / classical composer (hundreds of albums)
+/// otherwise churned those allocations on every repaint.
+pub(crate) struct ClassifiedDiscography {
+    /// The discography in chronological order; every index below points into this.
+    pub(crate) disc: std::rc::Rc<[Album]>,
+    /// Indices of albums where the artist is a product-level (album-artist) main -> Discography.
+    pub(crate) own: Vec<usize>,
+    /// Indices where the artist appears only through track-level credits -> Appears On.
+    pub(crate) appears: Vec<usize>,
+    /// `own` split by release type (indices into `disc`), preserving chronological order.
+    pub(crate) own_albums: Vec<usize>,
+    pub(crate) own_singles: Vec<usize>,
+    pub(crate) own_comps: Vec<usize>,
 }
 
 /// The release-type rule, pure so it is unit-testable without a `State`: the compilation
@@ -886,7 +919,7 @@ fn bucket_from(track_count: usize, duration_secs: f64, compilation: bool) -> Dis
 /// duration, and compilation flag from the artist's tracks on it. For a Discography
 /// album (the artist IS the album-artist) that set is the whole album save the rare
 /// guest-only track, so the threshold reads the release's own length.
-fn album_bucket(s: &State, alb: &Album) -> DiscBucket {
+pub(crate) fn album_bucket(s: &State, alb: &Album) -> DiscBucket {
     let compilation = alb
         .ids
         .first()
@@ -1693,6 +1726,99 @@ mod tests {
         assert!(
             !Rc::ptr_eq(&a, &c),
             "a changed year source must invalidate the cache"
+        );
+    }
+
+    /// The artist-detail own/appears partition + release-type bucket split is CLASSIFIED once per
+    /// `(library fingerprint, artist, album-year source)`, not re-run every frame. The page
+    /// otherwise re-partitioned the whole discography (each [`is_album_artist_of`] allocating a
+    /// name `Vec`) and re-bucketed it on every repaint; this guards that the classification is
+    /// memoized (a repeat call is a cache hit, the SAME allocation) and that a changed year source
+    /// rebuilds it exactly once more.
+    #[test]
+    fn artist_discography_classification_is_memoized() {
+        use crate::config::AlbumYearSource;
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![
+            tv_album(1, "Bach", "Cello Suites"),
+            tv_album(2, "Bach", "Goldberg"),
+            tv_album(3, "Satie", "Gymnopedies"),
+        ];
+        let ids = group_artists(&s.library, ArtistCreditView::Performers)
+            .into_iter()
+            .find(|a| a.name == "Bach")
+            .expect("a Bach artist")
+            .ids;
+
+        let before = crate::artist_discography_classified_build_count();
+        let a = s.artist_discography_classified("Bach", &ids, AlbumYearSource::Original);
+        let b = s.artist_discography_classified("Bach", &ids, AlbumYearSource::Original);
+        assert!(
+            Rc::ptr_eq(&a, &b),
+            "a repeat call at the same inputs must be a cache hit, not a re-classification"
+        );
+        assert_eq!(
+            crate::artist_discography_classified_build_count() - before,
+            1,
+            "the partition + bucket split must be built once, not once per call (per frame)"
+        );
+        assert_eq!(
+            a.own.len(),
+            2,
+            "Bach is the album-artist of both its albums"
+        );
+        assert!(
+            a.appears.is_empty(),
+            "Bach appears on no albums as a mere guest here"
+        );
+
+        // A changed year source invalidates the classification (it reorders/redates albums).
+        let c = s.artist_discography_classified("Bach", &ids, AlbumYearSource::Release);
+        assert!(
+            !Rc::ptr_eq(&a, &c),
+            "a changed year source must invalidate the classification cache"
+        );
+        assert_eq!(
+            crate::artist_discography_classified_build_count() - before,
+            2,
+            "a changed input rebuilds exactly once more"
+        );
+    }
+
+    /// The artist-name index is built ONCE per `artists_fingerprint`, so resolving an artist by
+    /// exact name is an O(1) map lookup rather than the O(artists) `.iter().find()` the Now Playing
+    /// "More from artist" strip otherwise ran every (animated) frame. Guards the memoized lookup +
+    /// its correctness (right index, `None` for an unknown name, rebuild on a library change).
+    #[test]
+    fn artist_index_by_name_is_memoized() {
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = vec![
+            tv_album(1, "Bach", "Cello Suites"),
+            tv_album(2, "Satie", "Gymnopedies"),
+        ];
+        let before = crate::artist_name_index_build_count();
+        let artists = s.grouped_artists();
+        let bach = s.artist_index_by_name("Bach").expect("Bach is indexed");
+        assert_eq!(artists[bach].name, "Bach", "resolves to the right artist");
+        // Repeat + a different name: all cache hits, so the map builds ONCE per fingerprint.
+        let _ = s.artist_index_by_name("Satie");
+        let _ = s.artist_index_by_name("Bach");
+        assert!(
+            s.artist_index_by_name("Nobody").is_none(),
+            "an unknown name resolves to None"
+        );
+        assert_eq!(
+            crate::artist_name_index_build_count() - before,
+            1,
+            "the name index builds once per fingerprint, not once per lookup (per frame)"
+        );
+        // A library change moves the fingerprint and rebuilds the index.
+        s.library.push(tv_album(3, "Ravel", "Bolero"));
+        let _ = s.artist_index_by_name("Ravel");
+        assert_eq!(
+            crate::artist_name_index_build_count() - before,
+            2,
+            "a library change rebuilds the index exactly once more"
         );
     }
 

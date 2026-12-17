@@ -87,6 +87,11 @@ pub(crate) const SEARCH_MAX_W: f32 = 360.0;
 /// math start out sensible on a long library.
 const TRACK_ROW_EST_H: f32 = 44.0;
 
+/// How many placeholder rows the cold-load [`track_list_skeleton`] paints: enough to over-fill a
+/// tall viewport so the instant skeleton reads as a full page, not a stub. Shown for ~one frame
+/// before the real rows flip in, so the surplus is cheap.
+const SKELETON_ROWS: usize = 18;
+
 /// The shared browse-page top bar, reused by Albums / Artists / Genres / Tracks /
 /// Playlists so every list page opens with the same search in the same place. A
 /// left-aligned `search` field bounded to [`SEARCH_MAX_W`] (responsive, it grows
@@ -302,68 +307,24 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
             );
     }
     let q = s.library_search.text.to_lowercase();
-    // A shared `Arc` snapshot of the library (memoized; see `State::library_arc`), so
-    // the virtual-row closures INDEX it rather than cloning every visible track every
-    // frame.
-    let lib = s.library_arc();
-    // The visible-INDEX list and its play-context ids, MEMOIZED by (library
-    // fingerprint, query), see `State::visible_tracks`. Re-filtering the whole
-    // library here otherwise ran every frame (O(n)/frame during a search, plus a
-    // million-element index Vec per frame with no query); now it's a cache hit while
-    // scrolling or re-rendering at a fixed query.
-    let (visible, ids) = s.visible_tracks(&q);
-    let body = if visible.is_empty() {
-        col().key("no-matches").grow(1.0).min_h(0.0).center().child(
-            text(t!("library.noMatch", query => s.library_search.text).to_string())
-                .color(p.text_secondary),
-        )
-    } else {
-        // Virtualized rows: only the window the viewport shows (plus a margin either
-        // side) is ever built. The build/key closures take `&State` and can borrow
-        // nothing, so they capture OWNED data: the memoized library `Rc`, the
-        // visible-INDEX list, and the context ids (cheap `u32`s), NEVER a per-frame
-        // clone of the visible TrackViews, which was a million clones/frame at a
-        // million tracks. Each row is keyed by its track id.
-        let pal = *p;
-        let count = visible.len();
-        let (key_lib, key_vis) = (lib.clone(), visible.clone());
-        let (build_lib, build_vis, build_ids) = (lib, visible, ids);
-        // `role("list")` announces the rows to assistive tech; each built row is a
-        // focusable button Tab reaches and Space plays. Only built (windowed) rows
-        // are in the element/a11y tree, which is how virtualization pays off.
-        let list = col()
-            .key("tracks-rows")
-            .role("list")
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                count,
-                TRACK_ROW_EST_H,
-                move |_s: &State, i: usize| {
-                    // Key each row the SAME as `track_row`'s own key ("track-{id}"),
-                    // so finders/tests keep resolving a row by its id.
-                    std::borrow::Cow::Owned(format!("track-{}", key_lib[key_vis[i]].id))
-                },
-                move |s: &State, i: usize| {
-                    let t = &build_lib[build_vis[i]];
-                    track_row(
-                        s,
-                        &pal,
-                        t,
-                        &build_ids,
-                        i,
-                        &spec,
-                        scale,
-                        &format!("track-{}", t.id),
-                    )
-                },
-            )
-            // The row keys are positional (`track-{id}` for the i-th visible track), so
-            // they only change when the visible set does, i.e. when (library fingerprint,
-            // query) changes, EXACTLY `visible_tracks`' own cache key. Telling the virtual
-            // list that lets a re-commit (a playback tick re-running the view) skip the
-            // per-row key call, so the list commits in time independent of its length
-            // instead of re-running `format!("track-{id}")` for all million rows.
-            .virtual_rows_version((s.library_fingerprint(), q.as_str()));
+    // Cold-first-paint skeleton (F-P1 for the landing page): the default empty-query Tracks view
+    // builds ~20 rich rows synchronously on first paint, which on a cold launch or after a rescan
+    // is a visible stall before any row appears. Paint a cheap row skeleton instead and let
+    // `settle_tracks_skeleton` (driven by the poll) flip to the real rows a frame later. Gated to
+    // the empty query (a search must show its matches at once) and to `!tracks_body_ready`, which
+    // is false during a scan (streaming partials stay visible) and once the rows are warm (so a
+    // plain re-nav never flashes a skeleton); keyed on the STRUCTURAL fingerprint so the loudness
+    // sweep never re-triggers it. Shares the real list's scroll container so the viewport is
+    // identical across the swap.
+    //
+    // `tracks_body_ready` is called UNCONDITIONALLY (not short-circuited behind `q.is_empty()`), so
+    // it records the current structural fingerprint EVERY frame the page renders. A search view
+    // shows real rows (never a skeleton), but the poll's `settle_tracks_skeleton` still needs that
+    // record to flip the page `warm`; without it, a structural change (a rescan completing) while a
+    // search is active left `settle` waiting for a skeleton paint that never comes, spinning the
+    // poll's `wake_after` at 60 Hz.
+    let body_ready = s.tracks_body_ready();
+    let body = if q.is_empty() && !body_ready {
         scrollbar::attach(
             col()
                 .key("tracks")
@@ -372,12 +333,90 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
                 })
                 .grow(1.0)
                 .min_h(0.0)
-                .child(list),
+                .child(track_list_skeleton(p)),
             "tracks",
             &LIB_SCROLL_THUMB.with(|t| t.clone()),
             "library-scrollbar",
             p,
         )
+    } else {
+        // A shared `Arc` snapshot of the library (memoized; see `State::library_arc`), so
+        // the virtual-row closures INDEX it rather than cloning every visible track every
+        // frame.
+        let lib = s.library_arc();
+        // The visible-INDEX list and its play-context ids, MEMOIZED by (library
+        // fingerprint, query), see `State::visible_tracks`. Re-filtering the whole
+        // library here otherwise ran every frame (O(n)/frame during a search, plus a
+        // million-element index Vec per frame with no query); now it's a cache hit while
+        // scrolling or re-rendering at a fixed query.
+        let (visible, ids) = s.visible_tracks(&q);
+        if visible.is_empty() {
+            col().key("no-matches").grow(1.0).min_h(0.0).center().child(
+                text(t!("library.noMatch", query => s.library_search.text).to_string())
+                    .color(p.text_secondary),
+            )
+        } else {
+            // Virtualized rows: only the window the viewport shows (plus a margin either
+            // side) is ever built. The build/key closures take `&State` and can borrow
+            // nothing, so they capture OWNED data: the memoized library `Rc`, the
+            // visible-INDEX list, and the context ids (cheap `u32`s), NEVER a per-frame
+            // clone of the visible TrackViews, which was a million clones/frame at a
+            // million tracks. Each row is keyed by its track id.
+            let pal = *p;
+            let count = visible.len();
+            let (key_lib, key_vis) = (lib.clone(), visible.clone());
+            let (build_lib, build_vis, build_ids) = (lib, visible, ids);
+            // `role("list")` announces the rows to assistive tech; each built row is a
+            // focusable button Tab reaches and Space plays. Only built (windowed) rows
+            // are in the element/a11y tree, which is how virtualization pays off.
+            let list = col()
+                .key("tracks-rows")
+                .role("list")
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    count,
+                    TRACK_ROW_EST_H,
+                    move |_s: &State, i: usize| {
+                        // Key each row the SAME as `track_row`'s own key ("track-{id}"),
+                        // so finders/tests keep resolving a row by its id.
+                        std::borrow::Cow::Owned(format!("track-{}", key_lib[key_vis[i]].id))
+                    },
+                    move |s: &State, i: usize| {
+                        let t = &build_lib[build_vis[i]];
+                        track_row(
+                            s,
+                            &pal,
+                            t,
+                            &build_ids,
+                            i,
+                            &spec,
+                            scale,
+                            &format!("track-{}", t.id),
+                        )
+                    },
+                )
+                // The row keys are positional (`track-{id}` for the i-th visible track), so
+                // they only change when the visible set does, i.e. when (library fingerprint,
+                // query) changes, EXACTLY `visible_tracks`' own cache key. Telling the virtual
+                // list that lets a re-commit (a playback tick re-running the view) skip the
+                // per-row key call, so the list commits in time independent of its length
+                // instead of re-running `format!("track-{id}")` for all million rows.
+                .virtual_rows_version((s.library_fingerprint(), q.as_str()));
+            scrollbar::attach(
+                col()
+                    .key("tracks")
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(list),
+                "tracks",
+                &LIB_SCROLL_THUMB.with(|t| t.clone()),
+                "library-scrollbar",
+                p,
+            )
+        }
     };
     let mut page = col()
         .key("library-page")
@@ -392,6 +431,67 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
     }
     page.child(track_header_row(p, &spec, s.show_loudness_columns))
         .child(body)
+}
+
+/// A neutral SKELETON for the Tracks list, painted on the cold first frame (a fresh launch or a
+/// post-rescan structural change) so the landing page appears instantly instead of stalling while
+/// its ~20 rich rows build synchronously. Each placeholder mirrors a real row's shape (a 32 pt
+/// cover square, a title bar, a subtitle bar, a duration stub) at [`TRACK_ROW_EST_H`], so the
+/// scroll height and row rhythm match and the swap to real rows (a frame later) does not jump.
+/// Pure placeholders: no data, no cover requests. Mirrors the browse grids' `skeleton_grid`.
+fn track_list_skeleton(p: &Palette) -> El {
+    let fill = p.muted;
+    // Shares the real list's key ("tracks-rows"), virtualization, and row stride, so the frame the
+    // real rows land is an IN-PLACE reconcile of the same virtual list (no subtree swap that would
+    // leave the skeleton lingering a frame), exactly as the browse grids reuse one grid key across
+    // `skeleton_grid` / `virtual_grid`.
+    col()
+        .key("tracks-rows")
+        .role("list")
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            SKELETON_ROWS,
+            TRACK_ROW_EST_H,
+            move |_s: &State, i: usize| std::borrow::Cow::Owned(format!("track-skeleton-row-{i}")),
+            move |_s: &State, i: usize| {
+                row()
+                    .key(format!("track-skeleton-row-{i}"))
+                    .center_y()
+                    .px(space::MD)
+                    .py(space::SM)
+                    .gap(space::MD)
+                    .child(
+                        el().key("track-skeleton-cover")
+                            .size(32.0, 32.0)
+                            .radius(radius::MD)
+                            .fill(fill),
+                    )
+                    .child(
+                        el().key("track-skeleton-title")
+                            .h(12.0)
+                            .grow(1.0)
+                            .max_w(260.0)
+                            .radius(radius::SM)
+                            .fill(fill),
+                    )
+                    .child(
+                        el().key("track-skeleton-sub")
+                            .h(10.0)
+                            .grow(1.0)
+                            .max_w(160.0)
+                            .radius(radius::SM)
+                            .fill(fill),
+                    )
+                    .child(
+                        el().key("track-skeleton-dur")
+                            .h(10.0)
+                            .w(40.0)
+                            .radius(radius::SM)
+                            .fill(fill),
+                    )
+            },
+        )
+        .virtual_rows_version(0u8)
 }
 
 /// Shared sort-bar pill styling: filled with the primary color when active, muted
@@ -845,6 +945,145 @@ mod tests {
         let (vis4, _) = s.visible_tracks("");
         assert_eq!(vis4.len(), 6);
         assert!(!std::rc::Rc::ptr_eq(&vis, &vis4));
+    }
+
+    /// The STRUCTURAL fingerprint ignores loudness, so a background DR/loudness sweep (which lands
+    /// `loudness.dr` on tracks ~2.5 Hz) does NOT move it, even though the full `library_fingerprint`
+    /// does. This is what lets the cold-Tracks skeleton gate on the structural fingerprint without
+    /// re-flashing a skeleton on every sweep tick while the page is open.
+    #[test]
+    fn structural_fingerprint_ignores_loudness() {
+        use soul_player_host::TrackLoudness;
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.library = (0..40u32).map(|i| tv(i, Some("FLAC"))).collect();
+        let before_struct = s.structural_fingerprint();
+        let before_full = s.library_fingerprint();
+        // A sweep lands DR on every track (so a sampled one is certainly hit).
+        for t in &mut s.library {
+            t.loudness = Some(TrackLoudness {
+                integrated_lufs: -14.0,
+                lra: 6.0,
+                true_peak_dbtp: -1.0,
+                plr: 9.0,
+                dr: 12.0,
+            });
+        }
+        assert_eq!(
+            s.structural_fingerprint(),
+            before_struct,
+            "a loudness sweep must NOT move the structural fingerprint"
+        );
+        assert_ne!(
+            s.library_fingerprint(),
+            before_full,
+            "the full fingerprint still reflects loudness (it keys the DR column + sort)"
+        );
+    }
+
+    /// The Tracks landing page paints a cheap SKELETON on a cold library (a fresh launch /
+    /// post-rescan structural change) instead of stalling while its ~20 rich rows build, then
+    /// flips to the real rows once the skeleton has shown (what the poll's `settle_tracks_skeleton`
+    /// drives). Guards the cold-first-paint skeleton wiring.
+    #[test]
+    fn tracks_paints_a_skeleton_on_a_cold_library_then_real_rows() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        let count_keys = |rt: &Runtime<State>, prefix: &str| {
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+                .count()
+        };
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.route = crate::Route::Library;
+        s.library = (0..200u32).map(|i| tv(i, Some("FLAC"))).collect();
+        // Wire the warmer so the cold-skeleton path is taken (an unwired warmer falls back to the
+        // synchronous real rows, exactly as the browse grids do headless).
+        s.warmer.wire();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        rt.frame(0.0);
+        // COLD first frame: skeleton placeholder rows, and NO real track rows built yet.
+        assert!(
+            count_keys(&rt, "track-skeleton-row-") > 0,
+            "the cold first frame paints skeleton rows"
+        );
+        assert_eq!(
+            count_keys(&rt, "track-cover-"),
+            0,
+            "the cold first frame builds no real rows (they are deferred behind the skeleton)"
+        );
+        // The poll settles the skeleton (flips to warm); the next frame paints the real rows.
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| {
+            s.settle_tracks_skeleton();
+        });
+        rt.frame(0.016);
+        assert!(
+            count_keys(&rt, "track-cover-") > 0,
+            "the real rows paint once the skeleton has settled"
+        );
+        // The virtual list drops the exiting skeleton rows on the following commit.
+        rt.settle_all();
+        rt.frame(0.032);
+        assert_eq!(
+            count_keys(&rt, "track-skeleton-row-"),
+            0,
+            "the skeleton is gone once the real rows have settled"
+        );
+    }
+
+    /// Regression: a search active on the Tracks page must NOT spin the skeleton poll. The view
+    /// renders real (search) rows rather than a skeleton, but `settle_tracks_skeleton` still needs
+    /// the page marked warm so it stops requesting frames. `tracks_body_ready` is therefore called
+    /// EVERY frame (not short-circuited behind the empty-query check), so a structural library
+    /// change while searching settles instead of waking the poll forever (a 60 Hz CPU spin before
+    /// the fix).
+    #[test]
+    fn a_search_active_on_tracks_does_not_spin_the_skeleton_poll() {
+        fn test_view(s: &State, cx: &mut Cx<State>) -> El {
+            let p = crate::current_palette(s, cx.system_dark());
+            let scale = cx.env().scale;
+            track_list(s, &p, cx, scale)
+        }
+        let mut s = State::new(soul_player_host::PlayerHandle::offline());
+        s.route = crate::Route::Library;
+        s.library = (0..60u32).map(|i| tv(i, Some("FLAC"))).collect();
+        s.warmer.wire();
+        s.library_search = rune::TextEdit::new("t3"); // a search is active (cold page)
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, test_view, (1100.0, 720.0), env);
+        rt.frame(0.0); // renders the search (real) rows AND records the structural fingerprint
+        // The search view shows real rows, never a skeleton.
+        let skel = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("track-skeleton-row-"))
+            })
+            .count();
+        assert_eq!(skel, 0, "a search shows real rows, not a cold skeleton");
+        // The poll must CONVERGE: one settle flips the page warm (the frame recorded the
+        // fingerprint), and a further settle then returns false (no more wakes). Before the fix
+        // `settle` returned true forever because the short-circuited `tracks_body_ready` never
+        // recorded the fingerprint for a non-empty query.
+        rt.update(|s: &mut State, _tx: &mut rune::Tx| {
+            s.settle_tracks_skeleton();
+        });
+        assert!(
+            !rt.state.settle_tracks_skeleton(),
+            "with a search active, settle must converge (mark warm), not spin the poll at 60 Hz"
+        );
     }
 
     /// Quantifies the search-filter memoization: the cold filter is O(n), but every

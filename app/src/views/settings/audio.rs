@@ -1254,6 +1254,7 @@ pub(crate) fn replaygain_card(s: &State, p: &Palette) -> El {
             t!("settings.rgNormalize").to_string(),
             t!("settings.rgNormalizeDesc").to_string(),
             on,
+            true,
             crate::toggle_replaygain,
             p,
         ))

@@ -971,6 +971,11 @@ fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &T
 /// Add / remove each normalize + record one undo step.
 fn labelled_token_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
     use crate::metadata_manager::MULTI_SEP;
+    // Genre has a known vocabulary (the library's genres), so it edits through a
+    // searchable multi-select dropdown rather than a free-text token field.
+    if field == UiField::Genre {
+        return labelled_genre_row(p, s, key, track);
+    }
     let values = field_values(s, key, field, track);
     let active = s.metadata_token_target == Some((key, field));
     let add_label = t!("metadata.addValue", field => field_label(field)).to_string();
@@ -1038,6 +1043,115 @@ fn field_values(s: &State, key: u64, field: UiField, track: &TrackView) -> Vec<S
         .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|v| !v.is_empty())
         .collect()
+}
+
+/// (All tracks, Genre) a labelled multi-select: the current genres as removable
+/// chips plus a "+ Add Genre" trigger that opens a searchable dropdown over the
+/// library's genres (with a create-new row). Mounted panel: [`genre_combo_overlay`].
+fn labelled_genre_row(p: &Palette, s: &State, key: u64, track: &TrackView) -> El {
+    use crate::metadata_manager::MULTI_SEP;
+    let values = field_values(s, key, UiField::Genre, track);
+    let trigger_key = format!("meta-genre-{key}");
+    let open = s.open_dropdown.as_deref() == Some(trigger_key.as_str());
+    let add_label = t!("metadata.addValue", field => field_label(UiField::Genre)).to_string();
+    let rm_vals = values.clone();
+    row()
+        .center_y()
+        .gap(space::MD)
+        .min_w(0.0)
+        .items_start()
+        .child(
+            text(field_label(UiField::Genre))
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .min_w(space::XXL * 3.0),
+        )
+        .child(crate::views::form::multi_select_trigger(
+            &format!("meta-genretok-{key}"),
+            &trigger_key,
+            &values,
+            add_label,
+            open,
+            p,
+            // Open/close the dropdown, resetting the search each open.
+            move |s: &mut State| {
+                commit_meta_edit(s);
+                s.metadata_token_target = None;
+                crate::toggle_dropdown(s, &format!("meta-genre-{key}"));
+                s.metadata_combo_query = rune::TextEdit::new("");
+            },
+            move |s: &mut State, i: usize| {
+                let mut v = rm_vals.clone();
+                if i < v.len() {
+                    v.remove(i);
+                }
+                s.metadata_mgr
+                    .set_manual(key, UiField::Genre, v.join(MULTI_SEP));
+                s.metadata_mgr.push_history();
+            },
+        ))
+}
+
+/// The searchable genre multi-select popover, for whichever track's "+ Add Genre"
+/// is open (`open_dropdown` keyed `meta-genre-<audio_key>`). Mounted at the window
+/// root via the overlay layer so it escapes the modal's scroll clip. `None` when
+/// no genre combo is open.
+pub(crate) fn genre_combo_overlay(s: &State, p: &Palette) -> Option<El> {
+    use crate::metadata_manager::{MULTI_SEP, UiField};
+    let open_key = s.open_dropdown.as_deref()?;
+    let audio_key: u64 = open_key.strip_prefix("meta-genre-")?.parse().ok()?;
+    let track = s.library.iter().find(|t| t.audio_key == audio_key)?;
+    let selected = field_values(s, audio_key, UiField::Genre, track);
+    let q = s.metadata_combo_query.text.trim().to_string();
+    let q_low = q.to_lowercase();
+    let known = s.album_genre_set();
+    let options: Vec<String> = known
+        .iter()
+        .filter(|g| q_low.is_empty() || g.to_lowercase().contains(&q_low))
+        .cloned()
+        .collect();
+    let show_create = !q.is_empty()
+        && !known.iter().any(|g| g.eq_ignore_ascii_case(&q))
+        && !selected.iter().any(|g| g.eq_ignore_ascii_case(&q));
+    let create_label =
+        show_create.then(|| t!("metadata.createValue", value => q.clone()).to_string());
+    let sel_toggle = selected.clone();
+    let sel_add = selected.clone();
+    Some(crate::views::form::multi_select_panel(
+        open_key,
+        &options,
+        &s.metadata_combo_query,
+        &selected,
+        t!("metadata.searchGenre").to_string(),
+        create_label,
+        t!("metadata.noGenres").to_string(),
+        p,
+        |s: &mut State| &mut s.metadata_combo_query,
+        // Toggle a known genre in/out of the selection (keeps the panel open).
+        move |s: &mut State, genre: String| {
+            let mut v = sel_toggle.clone();
+            if let Some(pos) = v.iter().position(|x| x.eq_ignore_ascii_case(&genre)) {
+                v.remove(pos);
+            } else {
+                v.push(genre);
+            }
+            s.metadata_mgr
+                .set_manual(audio_key, UiField::Genre, v.join(MULTI_SEP));
+            s.metadata_mgr.push_history();
+        },
+        // Add the typed query (Enter / the Create row), then clear the search.
+        move |s: &mut State| {
+            let add = s.metadata_combo_query.text.trim().to_string();
+            if !add.is_empty() && !sel_add.iter().any(|x| x.eq_ignore_ascii_case(&add)) {
+                let mut v = sel_add.clone();
+                v.push(add);
+                s.metadata_mgr
+                    .set_manual(audio_key, UiField::Genre, v.join(MULTI_SEP));
+                s.metadata_mgr.push_history();
+            }
+            s.metadata_combo_query = rune::TextEdit::new("");
+        },
+    ))
 }
 
 /// (All tracks) one editable field cell: shows the current value (a manual edit
@@ -2191,6 +2305,88 @@ mod tests {
         // + Add focuses this field's token input.
         click(&mut rt, "meta-tok-1-artist-add");
         assert_eq!(rt.state.metadata_token_target, Some((1, UiField::Artist)));
+    }
+
+    /// A test view that mounts the modal AND the genre combo popover together (as
+    /// the real `view()` does via its overlay layer), so a test can drive the
+    /// dropdown that is otherwise mounted at the window root.
+    fn test_view_combo(s: &State, cx: &mut Cx<State>) -> El {
+        let p = crate::current_palette(s, cx.system_dark());
+        col()
+            .child(overlay(s, &p, cx, 2.0).unwrap_or_else(|| el().key("meta-closed")))
+            .child(genre_combo_overlay(s, &p).unwrap_or_else(|| el().key("no-combo")))
+    }
+
+    /// e2e: the genre multi-select lists the library's genres, a click toggles one
+    /// in/out of the track's selection, and a typed new genre creates + adds it.
+    #[test]
+    fn genre_combo_toggles_known_and_creates_new() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let edited = inferred_track(1, "A", "Album X", field_bits::TITLE, 3 << shift);
+        let mut r = inferred_track(2, "B", "Album X", field_bits::TITLE, 3 << shift);
+        r.genre = Some(std::sync::Arc::from("Rock"));
+        let mut j = inferred_track(3, "C", "Album X", field_bits::TITLE, 3 << shift);
+        j.genre = Some(std::sync::Arc::from("Jazz"));
+        let mut s = open_with(vec![edited, r, j]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.expanded.insert(1);
+        s.open_dropdown = Some("meta-genre-1".into());
+        let mut rt = Runtime::new(s, test_view_combo, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // The library's genres render as options.
+        assert!(
+            rt.find("meta-genre-1-opt-Rock").is_some(),
+            "Rock option renders"
+        );
+        assert!(
+            rt.find("meta-genre-1-opt-Jazz").is_some(),
+            "Jazz option renders"
+        );
+        // Toggling a genre adds it to track 1 (which had none); toggling removes it.
+        click(&mut rt, "meta-genre-1-opt-Rock");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Genre),
+            Some("Rock")
+        );
+        click(&mut rt, "meta-genre-1-opt-Rock");
+        assert_eq!(rt.state.metadata_mgr.manual_value(1, UiField::Genre), None);
+    }
+
+    /// e2e: a query matching no known genre filters the list and offers a Create
+    /// row that adds the typed value as a new genre.
+    #[test]
+    fn genre_combo_create_row_adds_a_new_genre() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let edited = inferred_track(1, "A", "Album X", field_bits::TITLE, 3 << shift);
+        let mut r = inferred_track(2, "B", "Album X", field_bits::TITLE, 3 << shift);
+        r.genre = Some(std::sync::Arc::from("Rock"));
+        let mut s = open_with(vec![edited, r]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.expanded.insert(1);
+        s.open_dropdown = Some("meta-genre-1".into());
+        // Pre-set the query so the FIRST render filters + offers the create row (a
+        // direct state set does not re-render a Runtime mid-test the way a reducer
+        // does).
+        s.metadata_combo_query = rune::TextEdit::new("Ambient");
+        let mut rt = Runtime::new(s, test_view_combo, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("meta-genre-1-opt-Rock").is_none(),
+            "the query filters the non-matching Rock out"
+        );
+        assert!(
+            rt.find("meta-genre-1-create").is_some(),
+            "a Create row appears for the new genre"
+        );
+        click(&mut rt, "meta-genre-1-create");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Genre),
+            Some("Ambient")
+        );
     }
 
     /// A view that tolerates a closed modal (an inert keyed node), so a test can

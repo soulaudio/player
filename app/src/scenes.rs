@@ -692,6 +692,16 @@ pub(crate) fn scene_metadata_bulk(s: &mut State) {
     }
 }
 
+/// All-tracks with the first track expanded and its genre multi-select popover
+/// open, so `--snap` shows the searchable dropdown (options + checkmarks).
+pub(crate) fn scene_metadata_genre(s: &mut State) {
+    scene_metadata_all(s);
+    if let Some(key) = s.library.first().map(|t| t.audio_key) {
+        s.metadata_mgr.expanded.insert(key);
+        s.open_dropdown = Some(format!("meta-genre-{key}"));
+    }
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

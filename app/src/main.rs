@@ -1740,6 +1740,10 @@ struct State {
     /// a token add APPENDS a chip rather than replacing the whole value.
     pub(crate) metadata_token_buf: rune::TextEdit,
     pub(crate) metadata_token_target: Option<(u64, crate::metadata_manager::UiField)>,
+    /// (All tracks) the search text in the genre multi-select popover. Which
+    /// track's genre combo is open is held by `open_dropdown` (keyed
+    /// `meta-genre-<audio_key>`); this is its live filter query.
+    pub(crate) metadata_combo_query: rune::TextEdit,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2188,6 +2192,7 @@ impl State {
             metadata_bulk_buf: rune::TextEdit::new(""),
             metadata_token_buf: rune::TextEdit::new(""),
             metadata_token_target: None,
+            metadata_combo_query: rune::TextEdit::new(""),
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),
@@ -6440,6 +6445,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // files" confirm above it (Embed/Both destinations draw over the modal).
     overlays.extend(views::metadata::overlay(s, &p, cx, scale));
     overlays.extend(views::metadata::confirm_overlay(s, &p));
+    // The genre multi-select popover, anchored to whichever "+ Add Genre" is open
+    // (mounted at root so it escapes the modal's scroll clip).
+    overlays.extend(views::metadata::genre_combo_overlay(s, &p));
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
@@ -7751,6 +7759,7 @@ fn main() -> anyhow::Result<()> {
             ("metadata-ja", scene_metadata_ja),
             ("metadata-all", scene_metadata_all),
             ("metadata-bulk", scene_metadata_bulk),
+            ("metadata-genre", scene_metadata_genre),
             ("grid", scene_grid),
             ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),

@@ -348,6 +348,27 @@ metadata.addValue:
   zh: '添加%{field}'
   cs: 'Přidat %{field}'
   ja: '%{field}を追加'
+metadata.searchGenre:
+  en: 'Search or create genre'
+  de: 'Genre suchen oder erstellen'
+  es: 'Buscar o crear género'
+  zh: '搜索或创建流派'
+  cs: 'Hledat nebo vytvořit žánr'
+  ja: 'ジャンルを検索または作成'
+metadata.noGenres:
+  en: 'No genres found'
+  de: 'Keine Genres gefunden'
+  es: 'No se encontraron géneros'
+  zh: '未找到流派'
+  cs: 'Žádné žánry nenalezeny'
+  ja: 'ジャンルが見つかりません'
+metadata.createValue:
+  en: 'Create "%{value}"'
+  de: '„%{value}“ erstellen'
+  es: 'Crear «%{value}»'
+  zh: '创建“%{value}”'
+  cs: 'Vytvořit „%{value}“'
+  ja: '「%{value}」を作成'
 form.removeToken:
   en: 'Remove %{value}'
   de: '%{value} entfernen'

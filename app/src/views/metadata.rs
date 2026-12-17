@@ -307,6 +307,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
 /// and record which `(audio_key, field)` is live.
 pub(crate) fn begin_meta_edit(s: &mut State, key: u64, field: UiField, current: &str) {
     commit_meta_edit(s);
+    commit_group_edit(s);
     s.metadata_token_target = None;
     s.metadata_edit_buf = rune::TextEdit::new(current);
     s.metadata_edit_buf.focused = true;
@@ -338,6 +339,37 @@ pub(crate) fn submit_meta_edit(s: &mut State) {
         return;
     }
     commit_meta_edit(s);
+}
+
+/// (All tracks) start renaming an album group header: commit any other edit, then
+/// seed the shared buffer with the current album and record the group's library
+/// indices (every track the new name will be written to).
+pub(crate) fn begin_group_edit(s: &mut State, indices: std::rc::Rc<[usize]>, current: &str) {
+    commit_meta_edit(s);
+    s.metadata_token_target = None;
+    s.metadata_mgr.editing = None;
+    s.metadata_edit_buf = rune::TextEdit::new(current);
+    s.metadata_edit_buf.focused = true;
+    s.metadata_group_edit = Some(indices);
+}
+
+/// (All tracks) commit an album group rename: write the new Album to every track
+/// in the group (one undo step). A no-op when no group header is being edited;
+/// also called before an Apply so a typed-but-uncommitted rename still writes.
+pub(crate) fn commit_group_edit(s: &mut State) {
+    if let Some(indices) = s.metadata_group_edit.take() {
+        let value = s.metadata_edit_buf.text.clone();
+        for &idx in indices.iter() {
+            if let Some(key) = s.library.get(idx).map(|t| t.audio_key) {
+                s.metadata_mgr.set_manual(
+                    key,
+                    crate::metadata_manager::UiField::Album,
+                    value.clone(),
+                );
+            }
+        }
+        s.metadata_mgr.push_history();
+    }
 }
 
 /// (All tracks) apply the bulk bar's value to `field` on every selected track,
@@ -868,9 +900,61 @@ fn all_tracks_rows(s: &State, query: &str) -> Vec<MetaRow> {
     rows
 }
 
-/// (All tracks) a plain album group header: the album name and a file count.
-/// (A bulk album rename is the bulk bar's "Album" button over a selection.)
-fn all_tracks_group_header(p: &Palette, label: String, n: usize, i: usize) -> El {
+/// (All tracks) an album group header with an EDITABLE album name: click it to
+/// rename the album across every track in the group (an inline input; Enter
+/// commits). Shows a file count. (A selection-scoped rename is the bulk bar's
+/// "Album" button instead.)
+fn all_tracks_group_header(
+    p: &Palette,
+    s: &State,
+    label: String,
+    indices: std::rc::Rc<[usize]>,
+    i: usize,
+) -> El {
+    let n = indices.len();
+    let editing = s.metadata_group_edit.as_deref() == Some(indices.as_ref());
+    let album = if editing {
+        row()
+            .key(format!("meta-group-{i}-box"))
+            .grow(1.0)
+            .min_w(0.0)
+            .px(space::SM)
+            .py(space::XXS)
+            .radius(radius::XS)
+            .fill(p.muted)
+            .child(
+                rune::text_input(&s.metadata_edit_buf, type_::ITEM_STRONG)
+                    .key(format!("meta-group-{i}-input"))
+                    .single_line()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .color(p.fg)
+                    .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
+                    .on_submit(|s: &mut State, _tx| commit_group_edit(s)),
+            )
+    } else {
+        let seed = label.clone();
+        let idx = indices;
+        el().key(format!("meta-group-{i}-label"))
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .px(space::XXS)
+            .py(space::XXS)
+            .radius(radius::XS)
+            .cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(fx::HOVER))
+            .on_press(move |s: &mut State| begin_group_edit(s, idx.clone(), &seed))
+            .child(
+                text(label)
+                    .font(type_::ITEM_STRONG)
+                    .color(p.fg)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    };
     row()
         .key(format!("meta-group-{i}"))
         .center_y()
@@ -878,13 +962,7 @@ fn all_tracks_group_header(p: &Palette, label: String, n: usize, i: usize) -> El
         .min_w(0.0)
         .pt(space::MD)
         .pb(space::XXS)
-        .child(
-            text(label)
-                .font(type_::ITEM_STRONG)
-                .color(p.fg)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(album)
         .child(
             text(if n == 1 {
                 t!("metadata.group.fileOne").to_string()
@@ -892,8 +970,7 @@ fn all_tracks_group_header(p: &Palette, label: String, n: usize, i: usize) -> El
                 t!("metadata.group.count", count => n).to_string()
             })
             .font(type_::CAPTION)
-            .color(p.text_secondary)
-            .grow(1.0),
+            .color(p.text_secondary),
         )
 }
 
@@ -1331,7 +1408,7 @@ fn body(s: &State, p: &Palette, rows: Rc<[MetaRow]>, compact: bool, body_h: f32)
                     // Review accept-all/clear act on candidate indices, which these
                     // library-index groups are not.
                     crate::metadata_manager::MetadataMode::AllTracks => {
-                        all_tracks_group_header(&pal, label.clone(), indices.len(), i)
+                        all_tracks_group_header(&pal, s, label.clone(), indices.clone(), i)
                     }
                 },
                 MetaRow::File { idx, audio_key } => match s.metadata_mgr.mode {
@@ -2544,6 +2621,39 @@ mod tests {
             s.metadata_mgr.manual_value(1, UiField::Track),
             Some("7"),
             "a number commits"
+        );
+    }
+
+    /// e2e: clicking an album group header renames the album across every track in
+    /// the group in one commit (one undo step).
+    #[test]
+    fn album_group_header_rename_writes_album_to_all_tracks() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Old Album", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Old Album", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // Click the album group header to start a rename.
+        click(&mut rt, "meta-group-0-label");
+        assert!(
+            rt.state.metadata_group_edit.is_some(),
+            "clicking the header starts a group rename"
+        );
+        // Type a new album and commit; every track in the group gets it.
+        rt.state.metadata_edit_buf = rune::TextEdit::new("New Album");
+        commit_group_edit(&mut rt.state);
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Album),
+            Some("New Album")
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(2, UiField::Album),
+            Some("New Album")
         );
     }
 

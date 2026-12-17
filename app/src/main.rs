@@ -1748,6 +1748,10 @@ struct State {
     /// track's genre combo is open is held by `open_dropdown` (keyed
     /// `meta-genre-<audio_key>`); this is its live filter query.
     pub(crate) metadata_combo_query: rune::TextEdit,
+    /// (All tracks) the album group header being renamed inline, as the library
+    /// indices it spans; committing writes the new Album to every one. `None` when
+    /// no group header is being edited. Reuses `metadata_edit_buf` for the text.
+    pub(crate) metadata_group_edit: Option<std::rc::Rc<[usize]>>,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2198,6 +2202,7 @@ impl State {
             metadata_token_buf: rune::TextEdit::new(""),
             metadata_token_target: None,
             metadata_combo_query: rune::TextEdit::new(""),
+            metadata_group_edit: None,
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),
@@ -5822,6 +5827,7 @@ fn spawn_metadata_apply(s: &mut State) {
     // Flush a value typed into an inline cell but not yet Enter-committed, so a
     // press of Apply never silently drops the edit the user is mid-typing.
     views::metadata::commit_meta_edit(s);
+    views::metadata::commit_group_edit(s);
     let mut edits = s.metadata_mgr.pending_edits();
     // Fill-empty policy: keep only edits to fields the track does not already have.
     if s.metadata_fill_only {

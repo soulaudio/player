@@ -28,6 +28,7 @@ pub(super) fn metadata_card(s: &State, p: &Palette) -> El {
             t!("settings.metadata.embedBackup").to_string(),
             t!("settings.metadata.embedBackupDesc").to_string(),
             s.metadata_embed_backup,
+            true,
             |s: &mut State| crate::set_metadata_embed_backup(s, !s.metadata_embed_backup),
             p,
         ))

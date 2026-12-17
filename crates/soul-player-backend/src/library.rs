@@ -522,7 +522,7 @@ pub fn index_is_current(blob: &IndexBlob) -> bool {
 /// reader), so production code cannot name that crate. Kept in sync by the
 /// `index_format_version_constant_matches_core` test below, which does have
 /// the dev-dependency and fails if a core format bump forgets to update this.
-pub const INDEX_FORMAT_VERSION: u16 = 11;
+pub const INDEX_FORMAT_VERSION: u16 = 12;
 
 /// The `format_version` in `blob`'s `.soulidx` header (another version reads as
 /// an empty catalog), `None` when it has no readable header at all.

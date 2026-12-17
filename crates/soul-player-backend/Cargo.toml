@@ -20,6 +20,13 @@ soul-audio-queue = { git = "https://github.com/soulaudio/core", branch = "main",
 soul-audio-control = { git = "https://github.com/soulaudio/core", branch = "main", features = ["alloc"] }
 soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main" }
 soul-audio-tags = { git = "https://github.com/soulaudio/core", branch = "main", features = ["std"] }
+# WRITE path ONLY: the destructive `EmbedWriter` metadata backend stamps accepted
+# tags INTO the audio files via `lofty` (FLAC Vorbis comments, MP3 ID3v2, MP4
+# atoms). The READ side stays `soul-audio-tags` (above) throughout, including the
+# post-write verification: lofty writes, the in-house reader confirms. Permissive
+# (MIT/Apache-2.0), so it clears the root `deny.toml` license gate; a plain lib
+# with no GUI/windowing edge, so it clears the headless `[bans]` / arch gate.
+lofty = "0.26"
 # Streaming ITU-R BS.1770 / EBU R128 integrated-loudness analyzer (ReplayGain 2.0
 # target −18 LUFS). Drives the hybrid path: tracks with NO ReplayGain tags are
 # background-analyzed here so a computed gain can stand in for the missing tag.
@@ -45,6 +52,10 @@ soul-audio-playlist = { git = "https://github.com/soulaudio/core", branch = "mai
 # sources"); the DAP is the N=1 case and never links this.
 soul-audio-multicatalog = { git = "https://github.com/soulaudio/core", branch = "main" }
 anyhow = "1"
+# The durable metadata-overlay sidecar (`.soul/metadata/overrides.toml`) is a small
+# TOML file, written atomically (temp + rename), mirroring the app's playlist /
+# hidden-from-album stores. Pinned `1` like `soul-audio-server`.
+toml = "1"
 # "rc" lets the derive serialize the `Arc<str>` interned fields on TrackView
 # (artist/album/genre/format). Note: deserialization does NOT re-share Arcs
 # (each occurrence allocates), fine here, since interning is an in-process

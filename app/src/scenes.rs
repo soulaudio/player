@@ -310,6 +310,25 @@ pub(crate) fn scene_toasts(s: &mut State) {
     s.tray_hint_pending = true;
     s.update.supported = true;
     s.update.status = updater::UpdateStatus::Available(scene_update_found());
+    // Two tracks needing review so the universal "N tracks need metadata" toast
+    // joins the stack (its gates: no scan, Manager closed, not dismissed).
+    s.library = vec![
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+    ];
+}
+
+/// Music Data with tracks needing review, so `--snap` + the a11y sweep cover the
+/// "N tracks need metadata" warning card and its "Review" button at the top of
+/// the pane (the actionable in-settings surface for the Metadata Manager).
+pub(crate) fn scene_settings_music_review(s: &mut State) {
+    s.route = Route::Settings;
+    s.settings_tab = SettingsTab::MusicData;
+    s.library = vec![
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+        soul_player_host::TrackView::default(),
+    ];
 }
 /// German settings scenes: the longest-label locale we ship, for catching text
 /// overflow in `--snap`. `apply_locale` (not `set_locale_pref`) so the snapshot
@@ -491,6 +510,200 @@ pub(crate) fn scene_artists(s: &mut State) {
 pub(crate) fn scene_genres(s: &mut State) {
     s.route = Route::Genres;
 }
+/// The Metadata Manager review page ("Fix Tags") over a small library with a
+/// couple of path-inferred fields, so `--snap` and the a11y sweep cover the
+/// "Fix Tags" modal: its preview grid, row checkboxes, field cells, and the
+/// folder/album group header. Seeds the library directly and opens the modal
+/// (`show` rebuilds the session).
+pub(crate) fn scene_metadata(s: &mut State) {
+    use soul_player_host::{TrackView, field_bits as fb};
+    use std::sync::Arc;
+    fn mk(
+        audio_key: u64,
+        title: &str,
+        artist: Option<&str>,
+        album: Option<&str>,
+        inferred: u16,
+        confidence: u16,
+    ) -> TrackView {
+        TrackView {
+            audio_key,
+            title: Some(title.into()),
+            artist: artist.map(Arc::from),
+            album: album.map(Arc::from),
+            inferred,
+            confidence,
+            ..Default::default()
+        }
+    }
+    // Confidence packs `level` (1=Low, 2=Med, 3=High) into the 2-bit slot at
+    // `2 * trailing_zeros(bit)` (see `metadata_manager::Conf`). Take the field
+    // bit itself so the slot can never be mismatched.
+    let cf = |bit: u16, level: u16| level << (2 * bit.trailing_zeros());
+    // Long, abstract names (never real, per the fixture rule) so `--snap` exercises
+    // cell truncation/overflow the way a real library's long titles do, not the
+    // artificially short "Track One" placeholders a layout bug can hide behind.
+    let long_album = "The Extended Remastered Anniversary Collection, Volume One (Deluxe)";
+    let long_artist = "Artist One and the Rather Long-Named Orchestral Ensemble";
+    s.library = vec![
+        // Album One: title + track inferred, so each row carries the expander.
+        mk(
+            201,
+            "A Deliberately Long Track Title That Should Test Horizontal Cell Overflow",
+            Some(long_artist),
+            Some(long_album),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 3) | cf(fb::TRACK, 3),
+        ),
+        mk(
+            202,
+            "Second Movement (Alternate Take, Previously Unreleased Bonus Version)",
+            Some(long_artist),
+            Some(long_album),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 3) | cf(fb::TRACK, 2),
+        ),
+        mk(
+            203,
+            "Third",
+            Some(long_artist),
+            Some(long_album),
+            fb::TITLE | fb::TRACK,
+            cf(fb::TITLE, 2) | cf(fb::TRACK, 3),
+        ),
+        // Album Two: title + artist inferred (a compilation-style folder).
+        mk(
+            301,
+            "Track Four",
+            Some("Artist Two With a Fairly Long Compilation-Credit Name"),
+            Some("Compilation Two: Songs Collected From Various Long-Named Sessions"),
+            fb::TITLE | fb::ARTIST,
+            cf(fb::TITLE, 3) | cf(fb::ARTIST, 2),
+        ),
+        mk(
+            302,
+            "Track Five",
+            Some("Artist Three and Assorted Collaborators"),
+            Some("Compilation Two: Songs Collected From Various Long-Named Sessions"),
+            fb::TITLE | fb::ARTIST,
+            cf(fb::TITLE, 2) | cf(fb::ARTIST, 1),
+        ),
+        // A richly-inferred row (expanded below) exercising the extra-field rows.
+        TrackView {
+            audio_key: 303,
+            title: Some("Track Six With a Full Set of Extra Inferred Fields Below".into()),
+            artist: Some(Arc::from("Artist Four")),
+            album: Some(Arc::from(
+                "Compilation Two: Songs Collected From Various Long-Named Sessions",
+            )),
+            album_artist: Some(Arc::from("A Long Album-Artist Credit Spanning Many Words")),
+            disc_no: 1,
+            original_date: 1987 << 9,
+            composer: Some("Johann Sebastian Bach; Glenn Gould".into()),
+            comment: Some("Remastered from the original analog tapes, 2019".into()),
+            inferred: fb::TITLE | fb::ARTIST | fb::YEAR | fb::ALBUM_ARTIST | fb::DISC,
+            confidence: cf(fb::TITLE, 3)
+                | cf(fb::ARTIST, 3)
+                | cf(fb::YEAR, 2)
+                | cf(fb::ALBUM_ARTIST, 2)
+                | cf(fb::DISC, 1),
+            ..Default::default()
+        },
+        // A track with nothing inferred and a blank artist/album (needs manual
+        // attention), so the grid shows a no-guess candidate too.
+        mk(401, "Untitled", None, None, 0, 0),
+    ];
+    // Real path-inference always extracts a value with the field, so give each
+    // track-inferred row a track number (1, 2, 3) rather than leaving the guess
+    // value empty (which would read as a meaningless "(none)" in review).
+    for (i, t) in s.library.iter_mut().enumerate() {
+        if t.inferred & fb::TRACK != 0 {
+            t.track_no = (i as u16 % 3) + 1;
+        }
+    }
+    s.metadata_mgr.show(&s.library);
+    // Open one row's expander so the snapshot + a11y sweep cover the extra-field rows.
+    s.metadata_mgr.toggle_expanded(303);
+}
+
+/// Fix Tags with nothing to review (a fully-tagged library), so `--snap` + the
+/// a11y sweep cover the empty state (`metadata.empty`).
+pub(crate) fn scene_metadata_empty(s: &mut State) {
+    use soul_player_host::TrackView;
+    use std::sync::Arc;
+    s.library = vec![TrackView {
+        audio_key: 1,
+        title: Some("A Fully Tagged Track".into()),
+        artist: Some(Arc::from("A Tagged Artist")),
+        album: Some(Arc::from("A Tagged Album")),
+        inferred: 0,
+        confidence: 0,
+        ..Default::default()
+    }];
+    s.metadata_mgr.show(&s.library);
+}
+
+/// Fix Tags whose search matches nothing, so `--snap` covers the no-results
+/// state (`metadata.noMatch`), distinct from the nothing-to-review empty state.
+pub(crate) fn scene_metadata_search_empty(s: &mut State) {
+    scene_metadata(s);
+    s.metadata_search = rune::TextEdit::new("zzzz-no-such-track");
+}
+
+/// Fix Tags in German, the longest-label locale we ship, to catch toolbar /
+/// bulk-button / column-header text overflowing in a non-English UI.
+pub(crate) fn scene_metadata_de(s: &mut State) {
+    apply_locale("de");
+    scene_metadata(s);
+}
+
+/// Fix Tags in Spanish, Chinese, Czech, Japanese: the remaining shipped locales,
+/// so `--snap` can confirm each renders (CJK glyphs included) without overflow.
+pub(crate) fn scene_metadata_es(s: &mut State) {
+    apply_locale("es");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_zh(s: &mut State) {
+    apply_locale("zh");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_cs(s: &mut State) {
+    apply_locale("cs");
+    scene_metadata(s);
+}
+pub(crate) fn scene_metadata_ja(s: &mut State) {
+    apply_locale("ja");
+    scene_metadata(s);
+}
+
+/// Fix Tags on the "All tracks" tab (the free-form editor over the whole
+/// library), for `--snap` + the all-locale overflow sweep.
+pub(crate) fn scene_metadata_all(s: &mut State) {
+    scene_metadata(s);
+    s.metadata_mgr
+        .set_mode(crate::metadata_manager::MetadataMode::AllTracks);
+}
+
+/// All tracks with two rows ticked, so `--snap` shows the bulk "Set field" bar.
+pub(crate) fn scene_metadata_bulk(s: &mut State) {
+    scene_metadata_all(s);
+    // Disjoint field borrows: the loop reads `s.library` while mutating
+    // `s.metadata_mgr`, so no intermediate collect is needed.
+    for t in s.library.iter().take(2) {
+        s.metadata_mgr.toggle_selected(t.audio_key);
+    }
+}
+
+/// All-tracks with the first track expanded and its genre multi-select popover
+/// open, so `--snap` shows the searchable dropdown (options + checkmarks).
+pub(crate) fn scene_metadata_genre(s: &mut State) {
+    scene_metadata_all(s);
+    if let Some(key) = s.library.first().map(|t| t.audio_key) {
+        s.metadata_mgr.expanded.insert(key);
+        s.open_dropdown = Some(format!("meta-genre-{key}"));
+    }
+}
+
 /// Seed a synthetic library for `--snap` grid/zoom validation: 20 distinct albums
 /// across 8 artists and 6 genres, enough to fill and scroll the grid. Covers
 /// resolve to the music-note placeholder (no real files in a headless snapshot).

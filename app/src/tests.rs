@@ -2523,6 +2523,152 @@ fn app_layout_contains_itself_in_every_locale() {
     );
 }
 
+/// The Fix Tags modal must not overflow horizontally in ANY locale, at a wide
+/// desktop width and a narrow (mobile) one. German (the longest-label locale)
+/// clipped the "Clear" bulk button off the modal's right edge at narrow widths
+/// until the toolbar buttons were flattened to wrap individually; the desktop
+/// The "fill empty only" apply policy drops, from each edit, any field the
+/// track already has a non-blank value for, so a bulk set never overwrites an
+/// existing tag; a field the track lacks is kept, and an edit left with no
+/// fields is removed.
+#[test]
+fn fill_only_keeps_edits_only_for_empty_fields() {
+    use soul_player_host::{MetaField, TrackEdit, TrackView};
+    let lib = vec![TrackView {
+        audio_key: 5,
+        title: Some("Existing Title".into()),
+        album: None,
+        ..Default::default()
+    }];
+    let edits = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![
+            (MetaField::Title, Some("New Title".into())),
+            (MetaField::Album, Some("New Album".into())),
+        ],
+    }];
+    let filtered = crate::filter_fill_only(edits, &lib);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].fields.len(),
+        1,
+        "only the empty-field edit survives"
+    );
+    assert_eq!(filtered[0].fields[0].0, MetaField::Album);
+
+    // An edit whose every field is already filled drops out entirely.
+    let all_filled = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![(MetaField::Title, Some("x".into()))],
+    }];
+    assert!(crate::filter_fill_only(all_filled, &lib).is_empty());
+}
+
+/// `app_layout_contains_itself_in_every_locale` sweep never caught it because
+/// the buttons fit at 900px+. Guards that regression across every locale.
+#[test]
+fn metadata_modal_fits_in_every_locale() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let viewports = [(1100.0_f32, 760.0_f32), (440.0, 820.0)];
+    type NamedScene = (&'static str, fn(&mut State));
+    let scenes: [NamedScene; 2] = [("review", scene_metadata), ("all", scene_metadata_all)];
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            for (name, scene) in scenes {
+                let mut s = populated_state();
+                scene(&mut s);
+                // In All-tracks, also exercise a cell mid-edit (the inline text
+                // input) so its box is measured for overflow, not just the labels.
+                if name == "all"
+                    && let Some(key) = s.library.first().map(|t| t.audio_key)
+                {
+                    crate::views::metadata::begin_meta_edit(
+                        &mut s,
+                        key,
+                        crate::metadata_manager::UiField::Album,
+                        "Editing",
+                    );
+                    // A ticked track raises the bulk bar, so it is measured too.
+                    s.metadata_mgr.toggle_selected(key);
+                }
+                apply_locale(loc);
+                let mut rt = Runtime::new(s, view, viewport, env);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, viewport.0) {
+                    failures.push(format!("[{name}/{loc}@{}] {bad}", viewport.0));
+                }
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(
+        failures.is_empty(),
+        "{} Fix Tags overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The modal card must fit SHORT / NARROW windows: the measured-chrome body
+/// sizing shrinks the body so the fixed header + footer are never clipped off
+/// the top or bottom. A regression guard for the body-cap vertical overflow.
+#[test]
+fn metadata_modal_card_fits_short_windows() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    // Realistic short / narrow windows (a desktop window this short is already
+    // cramped; below this the fixed chrome alone fills the window).
+    let viewports = [
+        (1100.0_f32, 440.0_f32),
+        (380.0, 580.0),
+        (900.0, 500.0),
+        (700.0, 520.0),
+    ];
+    let mut failures = Vec::new();
+    for &(w, h) in &viewports {
+        let mut s = populated_state();
+        scene_metadata_all(&mut s);
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        // Two frames so the measured-chrome body sizing (which reads the prior
+        // frame's layout) converges before we measure the card.
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("metadata-modal-card"));
+        let Some(card) = card else {
+            failures.push(format!("{w}x{h}: no modal card rendered"));
+            continue;
+        };
+        let [_, y, _, ch] = card.rect;
+        if y < -1.0 {
+            failures.push(format!("{w}x{h}: card top clipped (y={y:.0})"));
+        }
+        if y + ch > h + 1.0 {
+            failures.push(format!(
+                "{w}x{h}: card overflows window bottom (y+h={:.0} > {h:.0})",
+                y + ch
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "modal card does not fit short windows:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// The Task 11 completeness-plus-overflow safety net for the Playlists
 /// feature: the same contain-itself invariant
 /// `app_layout_contains_itself_in_every_locale` checks, but for the two
@@ -10851,9 +10997,9 @@ fn toggling_strategy_persists() {
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
     // Tall enough that the Copy/Move row (below the Multi-disc albums picker,
-    // itself below the new Listening History card) is inside the viewport, a
-    // click only lands on a visible control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1300.0), env);
+    // the Listening History card, and the Metadata card) is inside the viewport,
+    // so a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-move");
     assert_eq!(
@@ -21498,6 +21644,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("artists", scene_artists),
     ("artist-detail", scene_artist_detail),
     ("genres", scene_genres),
+    ("metadata", scene_metadata),
     ("queue", scene_queue),
     ("collapsed", scene_collapsed),
     ("mobile-content", scene_mobile_content),
@@ -21586,6 +21733,96 @@ fn all_actionable_controls_are_labelled() {
         violations.len(),
         violations.join("\n")
     );
+}
+
+/// `finish_apply` with a successful report records it for the in-view result
+/// panel, clears the in-flight flag, and raises the "applied" toast notice; a
+/// hard error clears the report and leaves a failure notice.
+#[test]
+fn finish_apply_records_the_report_and_clears_the_busy_flag() {
+    use crate::metadata_manager::ApplyNotice;
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.metadata_mgr.applying = true; // a batch was "in flight"
+    let report = WriteReport {
+        applied: 2,
+        failed: vec![(7, "locked".to_string())],
+    };
+    finish_apply(&mut s, Ok(report));
+    assert!(!s.metadata_mgr.applying, "the busy flag is cleared");
+    let stored = s
+        .metadata_mgr
+        .last_report
+        .as_ref()
+        .expect("the report is stored for the result panel");
+    assert_eq!(stored.applied, 2);
+    assert_eq!(stored.failed.len(), 1);
+    assert_eq!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Applied {
+            applied: 2,
+            failed: 1
+        }),
+    );
+
+    // A hard error clears the report and leaves a failure notice.
+    s.metadata_mgr.applying = true;
+    finish_apply(&mut s, Err(std::io::Error::other("disk full")));
+    assert!(!s.metadata_mgr.applying);
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "an error leaves no report"
+    );
+    assert!(matches!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Failed(_))
+    ));
+}
+
+/// Applying with a destructive destination (Embed) opens the "write to your
+/// files" confirm instead of writing; the reversible Overlay applies with none.
+#[test]
+fn embed_destination_requires_a_confirm_before_writing() {
+    let track = || TrackView {
+        audio_key: 1,
+        title: Some("Guess".into()),
+        artist: Some(std::sync::Arc::from("An Artist")),
+        album: Some(std::sync::Arc::from("An Album")),
+        inferred: soul_player_host::field_bits::TITLE,
+        confidence: 0,
+        ..Default::default()
+    };
+
+    // Embed: Apply opens the confirm and writes nothing yet.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track()];
+    s.metadata_mgr.rebuild(&s.library);
+    s.metadata_mgr.accept_all();
+    s.metadata_mgr.dest = MetaDest::Embed;
+    request_metadata_apply(&mut s);
+    assert!(
+        s.metadata_mgr.confirm_embed,
+        "Embed opens the confirm first"
+    );
+    assert!(!s.metadata_mgr.applying, "nothing is in flight yet");
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "nothing is written before confirming"
+    );
+
+    // Cancelling closes it without writing.
+    cancel_metadata_apply(&mut s);
+    assert!(!s.metadata_mgr.confirm_embed);
+    assert!(s.metadata_mgr.last_report.is_none());
+
+    // Overlay is reversible, so Apply runs without ever opening the confirm.
+    let mut s2 = State::new(PlayerHandle::offline());
+    s2.library = vec![track()];
+    s2.metadata_mgr.rebuild(&s2.library);
+    s2.metadata_mgr.accept_all();
+    s2.metadata_mgr.dest = MetaDest::Overlay;
+    request_metadata_apply(&mut s2);
+    assert!(!s2.metadata_mgr.confirm_embed, "Overlay needs no confirm");
 }
 
 #[test]

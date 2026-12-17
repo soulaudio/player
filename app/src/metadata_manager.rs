@@ -349,6 +349,12 @@ pub(crate) struct MetadataManager {
     pub(crate) manual: std::collections::HashMap<(u64, UiField), String>,
     /// (All tracks) the `audio_key`s ticked for a bulk "Set field" action.
     pub(crate) selected: HashSet<u64>,
+    /// Undo/redo stack of `manual` snapshots; `history_pos` indexes the live one.
+    /// [`push_history`](Self::push_history) appends after a user edit (coalescing
+    /// no-ops and bounding the depth); [`undo`](Self::undo) / [`redo`](Self::redo)
+    /// restore a snapshot. Reset to a lone baseline by `show` / `clear_manual`.
+    pub(crate) history: Vec<std::collections::HashMap<(u64, UiField), String>>,
+    pub(crate) history_pos: usize,
 }
 
 /// The Manager's two tabs: [`Review`](MetadataMode::Review) is the scanner-flagged
@@ -379,6 +385,8 @@ impl Default for MetadataManager {
             editing: None,
             manual: std::collections::HashMap::new(),
             selected: HashSet::new(),
+            history: vec![std::collections::HashMap::new()],
+            history_pos: 0,
         }
     }
 }
@@ -527,6 +535,7 @@ impl MetadataManager {
         self.conf_filter = ConfFilter::All;
         self.expanded.clear();
         self.rebuild(library);
+        self.reset_history();
         self.open = true;
     }
 
@@ -559,10 +568,76 @@ impl MetadataManager {
     }
 
     /// Drop all pending manual edits (after a successful Apply has written them).
+    /// Resets the undo history to the written baseline: an Apply is a commit
+    /// point, not an undoable edit.
     pub(crate) fn clear_manual(&mut self) {
         self.manual.clear();
         self.editing = None;
         self.selected.clear();
+        self.reset_history();
+    }
+
+    /// Reset the undo history to a lone baseline = the current `manual` (on open
+    /// and after an Apply writes the pending edits).
+    fn reset_history(&mut self) {
+        self.history = vec![self.manual.clone()];
+        self.history_pos = 0;
+    }
+
+    /// Snapshot `manual` as a new history entry after a user edit: drop any redo
+    /// tail, coalesce a no-op (identical to the live entry), and bound the depth.
+    /// Call this at each user-action boundary (a committed cell, a bulk set, a
+    /// revert), NOT inside `set_manual` (a bulk set is one undo step, not N).
+    pub(crate) fn push_history(&mut self) {
+        self.history.truncate(self.history_pos + 1);
+        if self.history.last() == Some(&self.manual) {
+            return;
+        }
+        self.history.push(self.manual.clone());
+        const MAX: usize = 128;
+        if self.history.len() > MAX {
+            let drop = self.history.len() - MAX;
+            self.history.drain(..drop);
+        }
+        self.history_pos = self.history.len() - 1;
+    }
+
+    /// Whether there is a prior snapshot to [`undo`](Self::undo) to.
+    pub(crate) fn can_undo(&self) -> bool {
+        self.history_pos > 0
+    }
+    /// Whether there is a later snapshot to [`redo`](Self::redo) to.
+    pub(crate) fn can_redo(&self) -> bool {
+        self.history_pos + 1 < self.history.len()
+    }
+
+    /// Step back to the previous `manual` snapshot (if any).
+    pub(crate) fn undo(&mut self) {
+        if self.can_undo() {
+            self.history_pos -= 1;
+            self.manual = self.history[self.history_pos].clone();
+            self.editing = None;
+        }
+    }
+    /// Step forward to the next `manual` snapshot (if any).
+    pub(crate) fn redo(&mut self) {
+        if self.can_redo() {
+            self.history_pos += 1;
+            self.manual = self.history[self.history_pos].clone();
+            self.editing = None;
+        }
+    }
+
+    /// Discard every pending manual edit - an undoable "revert changes" (unlike
+    /// `clear_manual`, which is the post-Apply commit point and resets history).
+    pub(crate) fn revert(&mut self) {
+        if self.manual.is_empty() {
+            return;
+        }
+        self.manual.clear();
+        self.editing = None;
+        self.selected.clear();
+        self.push_history();
     }
 
     /// (All tracks) toggle whether a track is ticked for a bulk "Set field".
@@ -918,6 +993,69 @@ mod tests {
             mgr.manual_value(20, UiField::Artist),
             Some("Artist A; Artist B")
         );
+    }
+
+    #[test]
+    fn undo_redo_steps_through_edit_history() {
+        let mut mgr = MetadataManager::default();
+        assert!(!mgr.can_undo() && !mgr.can_redo(), "nothing edited yet");
+        mgr.set_manual(1, UiField::Title, "First".into());
+        mgr.push_history();
+        mgr.set_manual(1, UiField::Title, "Second".into());
+        mgr.push_history();
+        assert_eq!(mgr.manual_value(1, UiField::Title), Some("Second"));
+        assert!(mgr.can_undo() && !mgr.can_redo());
+        mgr.undo();
+        assert_eq!(mgr.manual_value(1, UiField::Title), Some("First"));
+        assert!(mgr.can_undo() && mgr.can_redo());
+        mgr.undo();
+        assert_eq!(
+            mgr.manual_value(1, UiField::Title),
+            None,
+            "back to baseline"
+        );
+        assert!(!mgr.can_undo() && mgr.can_redo());
+        mgr.redo();
+        assert_eq!(mgr.manual_value(1, UiField::Title), Some("First"));
+        // A fresh edit after an undo truncates the redo future.
+        mgr.set_manual(1, UiField::Title, "Branch".into());
+        mgr.push_history();
+        assert!(!mgr.can_redo(), "a fresh edit drops the redo tail");
+        assert_eq!(mgr.manual_value(1, UiField::Title), Some("Branch"));
+    }
+
+    #[test]
+    fn revert_discards_pending_and_is_undoable() {
+        let mut mgr = MetadataManager::default();
+        mgr.set_manual(1, UiField::Album, "A".into());
+        mgr.push_history();
+        mgr.set_manual(2, UiField::Album, "B".into());
+        mgr.push_history();
+        assert_eq!(mgr.pending_count(), 2);
+        mgr.revert();
+        assert!(
+            !mgr.has_pending_edits(),
+            "revert discards every pending edit"
+        );
+        assert!(mgr.can_undo(), "revert is itself undoable");
+        mgr.undo();
+        assert_eq!(
+            mgr.pending_count(),
+            2,
+            "undo brings the reverted edits back"
+        );
+    }
+
+    #[test]
+    fn clear_manual_resets_history_so_undo_cannot_cross_an_apply() {
+        let mut mgr = MetadataManager::default();
+        mgr.set_manual(1, UiField::Title, "X".into());
+        mgr.push_history();
+        assert!(mgr.can_undo());
+        // A successful Apply clears + baselines: nothing to undo across it.
+        mgr.clear_manual();
+        assert!(!mgr.can_undo() && !mgr.can_redo());
+        assert!(!mgr.has_pending_edits());
     }
 
     /// The standalone predicate the Library banner reuses: true for an

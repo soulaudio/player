@@ -300,6 +300,7 @@ pub(crate) fn commit_meta_edit(s: &mut State) {
     if let Some((key, field)) = s.metadata_mgr.editing.take() {
         let value = s.metadata_edit_buf.text.clone();
         s.metadata_mgr.set_manual(key, field, value);
+        s.metadata_mgr.push_history();
     }
 }
 
@@ -310,6 +311,7 @@ pub(crate) fn apply_bulk_field(s: &mut State, field: UiField) {
     let value = s.metadata_bulk_buf.text.clone();
     s.metadata_mgr.set_selected_field(field, &value);
     s.metadata_bulk_buf = rune::TextEdit::new("");
+    s.metadata_mgr.push_history();
 }
 
 /// (All tracks) a leading tick that adds/removes a track from the bulk selection.
@@ -512,10 +514,78 @@ fn mode_tabs(s: &State, p: &Palette) -> El {
         ))
 }
 
-/// The toolbar: search field, confidence filter, and the bulk actions. The bulk
-/// actions scope to the *currently filtered* candidates, so "Select all" never
-/// silently touches a row hidden by the search or confidence filter.
+/// The toolbar, contextual to the active tab: Needs-review shows search +
+/// confidence filter + the accept/clear bulk actions; All-tracks shows search +
+/// undo / redo / revert of the pending manual edits.
 fn toolbar(s: &State, p: &Palette) -> El {
+    use crate::metadata_manager::MetadataMode;
+    match s.metadata_mgr.mode {
+        MetadataMode::Review => review_toolbar(s, p),
+        MetadataMode::AllTracks => alltracks_toolbar(s, p),
+    }
+}
+
+/// (All tracks) search + undo / redo / revert of the pending manual edits. The
+/// accept-oriented actions don't apply (nothing here is a guess to accept); the
+/// bulk "Set field" bar appears below on selection instead.
+fn alltracks_toolbar(s: &State, p: &Palette) -> El {
+    let can_undo = s.metadata_mgr.can_undo();
+    let can_redo = s.metadata_mgr.can_redo();
+    // Revert discards the manual edits (what this tab produces), so gate it on
+    // those - not has_pending_edits(), which also counts accepted Review guesses
+    // that revert() would not touch.
+    let has_manual = !s.metadata_mgr.manual.is_empty();
+    row()
+        .key("metadata-toolbar")
+        .center_y()
+        .gap(space::LG)
+        .px(PAD)
+        .pb(space::LG)
+        .flex_wrap()
+        .child(
+            library::search_box(
+                &s.metadata_search,
+                "metadata-search",
+                t!("metadata.searchPlaceholder").to_string(),
+                p,
+                |s: &mut State| &mut s.metadata_search,
+            )
+            .grow(1.0)
+            .max_w(SEARCH_W),
+        )
+        .child(action_btn(
+            "metadata-undo",
+            Some(&icons::CHEVRON_LEFT),
+            t!("metadata.undo").to_string(),
+            false,
+            can_undo,
+            p,
+            |s: &mut State| s.metadata_mgr.undo(),
+        ))
+        .child(action_btn(
+            "metadata-redo",
+            Some(&icons::CHEVRON_RIGHT),
+            t!("metadata.redo").to_string(),
+            false,
+            can_redo,
+            p,
+            |s: &mut State| s.metadata_mgr.redo(),
+        ))
+        .child(action_btn(
+            "metadata-revert",
+            Some(&icons::REFRESH),
+            t!("metadata.revert").to_string(),
+            false,
+            has_manual,
+            p,
+            |s: &mut State| s.metadata_mgr.revert(),
+        ))
+}
+
+/// (Needs review) search field, confidence filter, and the accept/clear bulk
+/// actions. The bulk actions scope to the *currently filtered* candidates, so
+/// "Select all" never silently touches a row hidden by the search or filter.
+fn review_toolbar(s: &State, p: &Palette) -> El {
     row()
         .key("metadata-toolbar")
         .center_y()

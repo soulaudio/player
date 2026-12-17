@@ -341,6 +341,27 @@ metadata.multiHint:
   zh: '用 ; 分隔多个'
   cs: 'Více oddělte pomocí ;'
   ja: '複数は ; で区切ります'
+metadata.undo:
+  en: 'Undo'
+  de: 'Rückgängig'
+  es: 'Deshacer'
+  zh: '撤销'
+  cs: 'Zpět'
+  ja: '元に戻す'
+metadata.redo:
+  en: 'Redo'
+  de: 'Wiederholen'
+  es: 'Rehacer'
+  zh: '重做'
+  cs: 'Znovu'
+  ja: 'やり直す'
+metadata.revert:
+  en: 'Revert'
+  de: 'Verwerfen'
+  es: 'Descartar'
+  zh: '撤销更改'
+  cs: 'Vrátit změny'
+  ja: '変更を破棄'
 metadata.confHigh:
   en: 'High'
   de: 'Hoch'

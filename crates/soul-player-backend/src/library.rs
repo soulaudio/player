@@ -1234,6 +1234,10 @@ impl Library {
                     compilation: meta.compilation,
                     inferred: t.provenance,
                     confidence: t.confidence,
+                    // Per-track composer / comment (.soulidx v12); an empty heap
+                    // string (untagged, or an older index) maps to None.
+                    composer: resolve(cat, t.composer).filter(|s| !s.is_empty()),
+                    comment: resolve(cat, t.comment).filter(|s| !s.is_empty()),
                     // The track's STABLE content key, carried on the view so the UI
                     // can address a metadata edit by it and the host's overlay merge
                     // (`PlayerHandle::views_by`) joins overrides by it. `0` when the

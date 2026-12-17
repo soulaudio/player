@@ -62,6 +62,10 @@ pub enum MetaField {
     Disc,
     /// Genre.
     Genre,
+    /// Composer (writing credit), free text.
+    Composer,
+    /// Free-text comment.
+    Comment,
 }
 
 impl MetaField {
@@ -78,6 +82,8 @@ impl MetaField {
             MetaField::Track => "track",
             MetaField::Disc => "disc",
             MetaField::Genre => "genre",
+            MetaField::Composer => "composer",
+            MetaField::Comment => "comment",
         }
     }
 
@@ -95,6 +101,8 @@ impl MetaField {
             "track" => MetaField::Track,
             "disc" => MetaField::Disc,
             "genre" => MetaField::Genre,
+            "composer" => MetaField::Composer,
+            "comment" => MetaField::Comment,
             _ => return None,
         })
     }
@@ -336,6 +344,8 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                 view.genre = Some(Arc::from(value.as_str()));
                 view.genres.clear();
             }
+            MetaField::Composer => view.composer = Some(value.clone()),
+            MetaField::Comment => view.comment = Some(value.clone()),
         }
         // A user-set field is no longer path-inferred: clear its provenance bit so
         // the Metadata Manager stops flagging the track for review once the edit is
@@ -358,6 +368,8 @@ fn meta_field_bit(field: MetaField) -> u16 {
         MetaField::Track => field_bits::TRACK,
         MetaField::Disc => field_bits::DISC,
         MetaField::Genre => field_bits::GENRE,
+        MetaField::Composer => field_bits::COMPOSER,
+        MetaField::Comment => field_bits::COMMENT,
     }
 }
 
@@ -567,6 +579,8 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
             MetaField::Track => ItemKey::TrackNumber,
             MetaField::Disc => ItemKey::DiscNumber,
             MetaField::Genre => ItemKey::Genre,
+            MetaField::Composer => ItemKey::Composer,
+            MetaField::Comment => ItemKey::Comment,
         };
         match value {
             None => ops.push(TagOp::Remove(key)),
@@ -683,6 +697,10 @@ fn field_reads_back(tags: &soul_audio_tags::Tags, field: MetaField, want: Option
             Some(w) => tags.disc.is_some() && tags.disc == w.trim().parse::<u32>().ok(),
         },
         MetaField::Genre => tags.genre.as_deref() == want,
+        // Composer / comment are written as a single value (the editor is a plain
+        // text field), so the first-value reader compares exactly.
+        MetaField::Composer => tags.composer.as_deref() == want,
+        MetaField::Comment => tags.comment.as_deref() == want,
     }
 }
 
@@ -1072,6 +1090,61 @@ mod tests {
             Some("Artist A"),
             "the display string is the first artist"
         );
+    }
+
+    /// Composer and comment write and read back from a real FLAC, verified by
+    /// the field-reads-back check (so the batch only counts as applied when the
+    /// round-trip holds).
+    #[test]
+    fn embed_flac_writes_composer_and_comment() {
+        let work = staged("embed_flac_composer_comment", "meta.flac");
+        let report = EmbedWriter { make_backup: false }
+            .apply(&[TrackEdit {
+                audio_key: 1,
+                path: work.clone(),
+                fields: vec![
+                    (MetaField::Composer, Some("John Coltrane".to_owned())),
+                    (MetaField::Comment, Some("Ripped from vinyl".to_owned())),
+                ],
+            }])
+            .expect("the batch persists");
+        assert_eq!(report.applied, 1, "failed: {:?}", report.failed);
+        let tags = read_tags(&work);
+        assert_eq!(tags.composer.as_deref(), Some("John Coltrane"));
+        assert_eq!(tags.comment.as_deref(), Some("Ripped from vinyl"));
+    }
+
+    /// End-to-end through the REAL pipeline: writing composer + comment to a FLAC
+    /// then SCANNING its folder bakes them into the v12 index, and the projected
+    /// `TrackView` carries them (the whole tags -> import -> index -> views seam).
+    #[test]
+    fn scanned_composer_and_comment_project_onto_the_track_view() {
+        let work = staged("scan_composer_comment", "meta.flac");
+        EmbedWriter { make_backup: false }
+            .apply(&[TrackEdit {
+                audio_key: 1,
+                path: work.clone(),
+                fields: vec![
+                    (
+                        MetaField::Composer,
+                        Some("Johann Sebastian Bach".to_owned()),
+                    ),
+                    (
+                        MetaField::Comment,
+                        Some("Mastered for audiophiles".to_owned()),
+                    ),
+                ],
+            }])
+            .expect("tags persist");
+        let dir = work.parent().unwrap().to_path_buf();
+        let lib = crate::library::Library::scan(&dir).expect("scan succeeds");
+        let views = lib.views();
+        let t = views
+            .iter()
+            .find(|t| t.title.is_some())
+            .expect("the scanned track is present");
+        assert_eq!(t.composer.as_deref(), Some("Johann Sebastian Bach"));
+        assert_eq!(t.comment.as_deref(), Some("Mastered for audiophiles"));
     }
 
     /// MP3 (ID3v2): same round-trip, audio payload (the MPEG frames) intact.

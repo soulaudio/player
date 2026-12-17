@@ -88,6 +88,8 @@ pub(crate) enum UiField {
     Track,
     Disc,
     Genre,
+    Composer,
+    Comment,
 }
 
 impl UiField {
@@ -112,12 +114,14 @@ impl UiField {
     /// as always-on columns (also the extra editable fields in All-tracks). Genre
     /// is editable here but not in [`ALL`](Self::ALL): it has no path-inference
     /// provenance, so it never appears as a review guess, only a manual edit.
-    pub(crate) const EXTRA: [UiField; 5] = [
+    pub(crate) const EXTRA: [UiField; 7] = [
         UiField::AlbumArtist,
         UiField::Year,
         UiField::Track,
         UiField::Disc,
         UiField::Genre,
+        UiField::Composer,
+        UiField::Comment,
     ];
 
     /// This field's bit in [`TrackView::inferred`] / [`TrackView::confidence`].
@@ -131,6 +135,8 @@ impl UiField {
             UiField::Track => field_bits::TRACK,
             UiField::Disc => field_bits::DISC,
             UiField::Genre => field_bits::GENRE,
+            UiField::Composer => field_bits::COMPOSER,
+            UiField::Comment => field_bits::COMMENT,
         }
     }
 
@@ -146,6 +152,8 @@ impl UiField {
             UiField::Track => MetaField::Track,
             UiField::Disc => MetaField::Disc,
             UiField::Genre => MetaField::Genre,
+            UiField::Composer => MetaField::Composer,
+            UiField::Comment => MetaField::Comment,
         }
     }
 
@@ -162,6 +170,8 @@ impl UiField {
             MetaField::Track => UiField::Track,
             MetaField::Disc => UiField::Disc,
             MetaField::Genre => UiField::Genre,
+            MetaField::Composer => UiField::Composer,
+            MetaField::Comment => UiField::Comment,
         }
     }
 
@@ -200,6 +210,8 @@ impl UiField {
             UiField::Disc => (track.disc_no != 0).then(|| track.disc_no.to_string()),
             UiField::Genre => join_names(track.genres.iter().map(|g| g.as_ref()).collect())
                 .or_else(|| track.genre.as_deref().map(str::to_string)),
+            UiField::Composer => track.composer.clone(),
+            UiField::Comment => track.comment.clone(),
         }
     }
 

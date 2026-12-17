@@ -474,6 +474,20 @@ metadata.field.genre:
   zh: '流派'
   cs: 'Žánr'
   ja: 'ジャンル'
+metadata.field.composer:
+  en: 'Composer'
+  de: 'Komponist'
+  es: 'Compositor'
+  zh: '作曲者'
+  cs: 'Skladatel'
+  ja: '作曲者'
+metadata.field.comment:
+  en: 'Comment'
+  de: 'Kommentar'
+  es: 'Comentario'
+  zh: '注释'
+  cs: 'Komentář'
+  ja: 'コメント'
 metadata.applying:
   en: 'Applying…'
   de: 'Wird angewendet…'

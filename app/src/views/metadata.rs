@@ -2270,6 +2270,8 @@ fn field_label(f: UiField) -> String {
         UiField::Track => t!("metadata.field.track"),
         UiField::Disc => t!("metadata.field.disc"),
         UiField::Genre => t!("metadata.field.genre"),
+        UiField::Composer => t!("metadata.field.composer"),
+        UiField::Comment => t!("metadata.field.comment"),
     }
     .to_string()
 }
@@ -2285,6 +2287,8 @@ fn field_slug(f: UiField) -> &'static str {
         UiField::Track => "track",
         UiField::Disc => "disc",
         UiField::Genre => "genre",
+        UiField::Composer => "composer",
+        UiField::Comment => "comment",
     }
 }
 
@@ -2895,6 +2899,34 @@ mod tests {
             Some((1, UiField::Title)),
             "Shift-Tab at the start does not wrap"
         );
+    }
+
+    /// Composer and comment read off the track view and are plain-text EXTRA
+    /// fields (editable in the detail panel, not multi-value chips, not numeric).
+    #[test]
+    fn composer_and_comment_are_editable_text_fields() {
+        use crate::metadata_manager::UiField;
+        let track = TrackView {
+            audio_key: 1,
+            title: Some("Blue Train".into()),
+            composer: Some("John Coltrane".into()),
+            comment: Some("Ripped from vinyl".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            UiField::Composer.value_of(&track),
+            Some("John Coltrane".to_string())
+        );
+        assert_eq!(
+            UiField::Comment.value_of(&track),
+            Some("Ripped from vinyl".to_string())
+        );
+        assert!(UiField::EXTRA.contains(&UiField::Composer));
+        assert!(UiField::EXTRA.contains(&UiField::Comment));
+        assert!(!UiField::Composer.is_multi_value());
+        assert!(!UiField::Comment.is_multi_value());
+        assert!(!UiField::Composer.is_numeric());
+        assert!(!UiField::Comment.is_numeric());
     }
 
     /// Applying a field to the album writes this track's value to every track in

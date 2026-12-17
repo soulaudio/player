@@ -556,6 +556,12 @@ pub mod field_bits {
     pub const DISC: u16 = 1 << 6;
     /// The GENRE field bit.
     pub const GENRE: u16 = 1 << 7;
+    /// The COMPOSER field bit. Composer is never path-inferred (like genre), so
+    /// this bit is never set in `TrackView::inferred`; it exists only so an
+    /// applied composer override has a provenance bit to clear.
+    pub const COMPOSER: u16 = 1 << 8;
+    /// The COMMENT field bit (never path-inferred, see [`COMPOSER`]).
+    pub const COMMENT: u16 = 1 << 9;
 }
 
 /// A library track as sent to the UI (no path, no cover bytes).
@@ -715,6 +721,16 @@ pub struct TrackView {
     /// host's overlay merge (`PlayerHandle::views_by`) joins overrides by it.
     #[serde(default)]
     pub audio_key: u64,
+    /// The track's composer tag (multi-value joined with `"; "`), or `None` when
+    /// untagged. Kept an owned `String` like `title` (no interning: composers are
+    /// mid-cardinality and only the Metadata Manager reads them). `None` on an
+    /// index baked before the `.soulidx` v12 `TRACK_COMPOSER` section existed.
+    #[serde(default)]
+    pub composer: Option<String>,
+    /// The track's free-text comment tag, or `None` when untagged. `None` on an
+    /// index baked before the v12 `TRACK_COMMENT` section existed.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

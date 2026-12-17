@@ -350,6 +350,50 @@ pub(crate) fn cancel_meta_edit(s: &mut State) {
     s.metadata_token_target = None;
 }
 
+/// (All tracks) Tab / Shift-Tab between the single-value TEXT cells (title, album,
+/// year, track, disc) of the SAME track: commit the current cell, then open the
+/// editor on the next (`delta = 1`) or previous (`delta = -1`) text field, stopping
+/// at the ends. Multi-value fields (artist / album-artist / genre) have their own
+/// chip editors and are skipped. An invalid numeric blocks the move (the editor
+/// stays open, like Enter) so a bad value is never silently dropped on the way out.
+pub(crate) fn step_meta_edit(s: &mut State, delta: i32) {
+    use crate::metadata_manager::UiField;
+    let Some((key, field)) = s.metadata_mgr.editing else {
+        return;
+    };
+    if field.is_numeric()
+        && !crate::metadata_manager::is_valid_numeric(field, &s.metadata_edit_buf.text)
+    {
+        return;
+    }
+    let order: Vec<UiField> = UiField::PRIMARY
+        .into_iter()
+        .chain(UiField::EXTRA)
+        .filter(|f| !f.is_multi_value())
+        .collect();
+    let Some(pos) = order.iter().position(|&f| f == field) else {
+        return;
+    };
+    let next = pos as i32 + delta;
+    if next < 0 || next as usize >= order.len() {
+        return;
+    }
+    let target = order[next as usize];
+    commit_meta_edit(s);
+    let current = s
+        .metadata_mgr
+        .manual_value(key, target)
+        .map(str::to_string)
+        .or_else(|| {
+            s.library
+                .iter()
+                .find(|t| t.audio_key == key)
+                .and_then(|t| target.value_of(t))
+        })
+        .unwrap_or_default();
+    begin_meta_edit(s, key, target, &current);
+}
+
 /// (All tracks) start renaming an album group header: commit any other edit, then
 /// seed the shared buffer with the current album and record the group's library
 /// indices (every track the new name will be written to).
@@ -1401,15 +1445,20 @@ fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackV
             .invalid(invalid)
             .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
             .on_submit(|s: &mut State, _tx| submit_meta_edit(s))
-            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| match ev.key {
                 // Esc reverts the edit (drop the draft) instead of leaving a blurred
                 // half-edit; consume it so the input does not also blur oddly.
-                if matches!(ev.key, rune::Key::Escape) {
+                rune::Key::Escape => {
                     cancel_meta_edit(s);
                     true
-                } else {
-                    false
                 }
+                // Tab / Shift-Tab commit this cell and move to the next / previous
+                // text cell, so the panel is editable without reaching for the mouse.
+                rune::Key::Tab => {
+                    step_meta_edit(s, if ev.mods.shift { -1 } else { 1 });
+                    true
+                }
+                _ => false,
             });
         if field.is_multi_value() {
             // Hint the separator convention when editing an empty multi-value cell.
@@ -2791,6 +2840,60 @@ mod tests {
             rt.state.metadata_mgr.manual_value(1, UiField::Title),
             None,
             "the edit was not committed"
+        );
+    }
+
+    /// e2e: Tab / Shift-Tab while editing a cell commits it and moves to the next /
+    /// previous single-value TEXT cell, skipping the multi-value chip fields, and
+    /// stops at the ends rather than wrapping.
+    #[test]
+    fn tab_moves_between_text_cells() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        use rune::{Key, KeyEvent, Mods};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Keep Me",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        let tab = |rt: &mut Runtime<State>, shift: bool| {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(0.0);
+        };
+        // Start on Title; Tab skips the multi-value Artist and lands on Album.
+        click(&mut rt, "meta-edit-1-title");
+        assert_eq!(rt.state.metadata_mgr.editing, Some((1, UiField::Title)));
+        tab(&mut rt, false);
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Album)),
+            "Tab skips the Artist chip field and moves to Album"
+        );
+        // Shift-Tab goes back to Title.
+        tab(&mut rt, true);
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Title)),
+            "Shift-Tab moves back to Title"
+        );
+        // Shift-Tab at the first text cell stays put (no wrap).
+        tab(&mut rt, true);
+        assert_eq!(
+            rt.state.metadata_mgr.editing,
+            Some((1, UiField::Title)),
+            "Shift-Tab at the start does not wrap"
         );
     }
 

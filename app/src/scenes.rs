@@ -599,6 +599,8 @@ pub(crate) fn scene_metadata(s: &mut State) {
             album_artist: Some(Arc::from("A Long Album-Artist Credit Spanning Many Words")),
             disc_no: 1,
             original_date: 1987 << 9,
+            composer: Some("Johann Sebastian Bach; Glenn Gould".into()),
+            comment: Some("Remastered from the original analog tapes, 2019".into()),
             inferred: fb::TITLE | fb::ARTIST | fb::YEAR | fb::ALBUM_ARTIST | fb::DISC,
             confidence: cf(fb::TITLE, 3)
                 | cf(fb::ARTIST, 3)

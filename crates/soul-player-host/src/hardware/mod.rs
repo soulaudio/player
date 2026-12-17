@@ -2,17 +2,24 @@
 //!
 //! A pure-Rust [`nusb`] hotplug watcher over a connected Soul Audio device: it
 //! reports a matching device's cached identity ([`HardwareInfo`]) as the device
-//! connects and disconnects. Phase 1 never opens the device (the identity is read
-//! from the operating system's enumeration cache) and never runs an external
-//! process; later phases add the vendor-protocol client and in-process DFU
-//! flashing on this same transport. The "no external toolchain" rule is an
-//! architectural invariant (ADR 0020), enforced by
-//! `crates/soul-player-host/tests/architecture.rs`.
+//! connects and disconnects, and on connect it claims the vendor interface and
+//! reads the device's version, storage, and diagnostics over the vendor control
+//! protocol ([`DeviceReport`], #105). All USB is in-process pure Rust and no
+//! external process is ever run, an architectural invariant (ADR 0020) enforced
+//! by `crates/soul-player-host/tests/architecture.rs`. A later phase adds
+//! in-process DFU flashing on this same transport.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use futures_lite::StreamExt;
 use nusb::MaybeFuture;
+use nusb::transfer::{ControlIn, ControlType, Recipient};
+
+/// How long a single vendor control-IN request may take before it is abandoned
+/// (the field it would fill stays `None`). Connects are rare, so a bounded wait
+/// per request keeps a non-answering device from stalling the watch thread.
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// A connected USB device's cached identity, read from operating-system
 /// enumeration data without opening the device.
@@ -32,11 +39,26 @@ pub struct HardwareInfo {
     pub serial: Option<String>,
 }
 
+/// What the device reports over the vendor protocol (#105). Each field is `None`
+/// when that query failed (old firmware, a stalled request, or no vendor
+/// interface to claim), so the dialog degrades gracefully to the descriptor
+/// identity in [`HardwareInfo`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceReport {
+    /// Device identity: firmware version, model, git provenance.
+    pub info: Option<soul_usb_protocol::DeviceInfo>,
+    /// Storage status: presence, total, and free (or unknown).
+    pub storage: Option<soul_usb_protocol::Storage>,
+    /// Health and diagnostics flags.
+    pub status: Option<soul_usb_protocol::Status>,
+}
+
 /// A hotplug transition for a device matching the watched id set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HardwareEvent {
-    /// A matching device appeared, or was already present when the watch began.
-    Connected(HardwareInfo),
+    /// A matching device appeared (or was already present when the watch began),
+    /// with whatever the vendor protocol returned.
+    Connected(HardwareInfo, DeviceReport),
     /// A previously reported device went away.
     Disconnected(HardwareInfo),
 }
@@ -58,14 +80,77 @@ fn info_of(d: &nusb::DeviceInfo) -> HardwareInfo {
     }
 }
 
+/// Open `d`, claim its vendor-class (`0xFF`) interface, and read the device's
+/// version, storage, and diagnostics over the vendor control protocol (#105).
+/// Best-effort: any open / claim / transfer failure leaves that field `None`.
+/// All in-process pure-Rust USB (ADR 0020); never runs an external process.
+fn query(d: &nusb::DeviceInfo) -> DeviceReport {
+    use soul_usb_protocol::Command;
+
+    let mut report = DeviceReport::default();
+    let device = match d.open().wait() {
+        Ok(dev) => dev,
+        Err(e) => {
+            tracing::debug!("opening device for the vendor query failed: {e}");
+            return report;
+        }
+    };
+    let Some(iface_num) = vendor_interface_number(&device) else {
+        tracing::debug!("device has no vendor interface to query");
+        return report;
+    };
+    let interface = match device.claim_interface(iface_num).wait() {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::debug!("claiming the vendor interface failed: {e}");
+            return report;
+        }
+    };
+    let read = |cmd: Command, len: u16| -> Option<Vec<u8>> {
+        interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Interface,
+                    request: cmd.as_u8(),
+                    value: 0,
+                    index: u16::from(iface_num),
+                    length: len,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .wait()
+            .ok()
+    };
+    report.info = read(
+        Command::DeviceInfo,
+        soul_usb_protocol::DeviceInfo::LEN as u16,
+    )
+    .and_then(|b| soul_usb_protocol::DeviceInfo::from_bytes(&b).ok());
+    report.storage = read(Command::Storage, soul_usb_protocol::Storage::LEN as u16)
+        .and_then(|b| soul_usb_protocol::Storage::from_bytes(&b).ok());
+    report.status = read(Command::Status, soul_usb_protocol::Status::LEN as u16)
+        .and_then(|b| soul_usb_protocol::Status::from_bytes(&b).ok());
+    report
+}
+
+/// The number of the device's vendor-specific (class `0xFF`) interface, if any.
+fn vendor_interface_number(device: &nusb::Device) -> Option<u8> {
+    let config = device.active_configuration().ok()?;
+    config
+        .interfaces()
+        .find(|iface| iface.alt_settings().any(|alt| alt.class() == 0xFF))
+        .map(|iface| iface.interface_number())
+}
+
 /// Watch for devices whose `(vendor, product)` id is in `match_keys`, reporting
 /// every connect and disconnect to `on_event`, forever. Devices already present
 /// when the watch begins are reported as [`HardwareEvent::Connected`] first, then
 /// changes stream in. This blocks the calling thread (run it on a dedicated one)
 /// and returns only if the platform's hotplug watch cannot be created.
 ///
-/// Pure-Rust USB throughout: no device is opened in this phase and no external
-/// process is ever run (ADR 0020).
+/// Pure-Rust USB throughout: all work (including the per-connect [`query`]) is
+/// in-process and no external process is ever run (ADR 0020).
 pub fn watch(match_keys: Vec<(u16, u16)>, mut on_event: impl FnMut(HardwareEvent)) {
     // Create the hotplug watch first, so a device plugged in during the initial
     // snapshot below still arrives (as a stream event we dedup against `seen`).
@@ -87,8 +172,9 @@ pub fn watch(match_keys: Vec<(u16, u16)>, mut on_event: impl FnMut(HardwareEvent
             for d in list {
                 if key_matches(d.vendor_id(), d.product_id(), &match_keys) {
                     let info = info_of(&d);
+                    let report = query(&d);
                     seen.insert(d.id(), info.clone());
-                    on_event(HardwareEvent::Connected(info));
+                    on_event(HardwareEvent::Connected(info, report));
                 }
             }
         }
@@ -104,8 +190,9 @@ pub fn watch(match_keys: Vec<(u16, u16)>, mut on_event: impl FnMut(HardwareEvent
                     && !seen.contains_key(&id)
                 {
                     let info = info_of(&d);
+                    let report = query(&d);
                     seen.insert(id, info.clone());
-                    on_event(HardwareEvent::Connected(info));
+                    on_event(HardwareEvent::Connected(info, report));
                 }
             }
             nusb::hotplug::HotplugEvent::Disconnected(id) => {

@@ -5853,6 +5853,7 @@ dependencies = [
  "soul-audio-organize",
  "soul-audio-playlist",
  "soul-player-backend",
+ "soul-usb-protocol",
  "sysinfo",
  "tracing",
  "unicode-normalization",
@@ -5901,6 +5902,10 @@ dependencies = [
  "zune-core",
  "zune-jpegxl",
 ]
+
+[[package]]
+name = "soul-usb-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "soul-window-icon"

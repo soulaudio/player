@@ -66,24 +66,40 @@ fn disconnected_body(p: &Palette) -> El {
         )
 }
 
-/// The connected state: the device's identity, read from its USB descriptors.
+/// The connected state: identity, firmware version, storage, and diagnostics
+/// read live from the device over the vendor protocol (falling back to the USB
+/// descriptor when the device did not answer).
 fn connected_body(c: &ConnectedDevice, p: &Palette) -> El {
-    let mut rows = col().gap(space::SM);
+    let mut ident = col().gap(space::SM);
     if let Some(manufacturer) = &c.info.manufacturer {
-        rows = rows.child(info_row(
+        ident = ident.child(info_row(
             t!("device.manufacturer").to_string(),
             manufacturer.clone(),
             p,
         ));
     }
     if let Some(serial) = &c.info.serial {
-        rows = rows.child(info_row(t!("device.serial").to_string(), serial.clone(), p));
+        ident = ident.child(info_row(t!("device.serial").to_string(), serial.clone(), p));
     }
-    rows.child(info_row(
+    ident = ident.child(info_row(
         t!("device.firmware").to_string(),
-        firmware_coarse(c.info.bcd_device),
+        firmware_version(c),
         p,
-    ))
+    ));
+
+    let mut body = col()
+        .gap(space::MD)
+        .child(ident)
+        .child(storage_section(c, p));
+    if let Some(line) = diagnostics_line(c) {
+        body = body.child(
+            text(line)
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .wrap(),
+        );
+    }
+    body
 }
 
 /// One labelled identity row: a muted caption on the left, the value right-aligned.
@@ -102,9 +118,83 @@ fn info_row(label: String, value: String, p: &Palette) -> El {
         )
 }
 
-/// The coarse firmware version carried in the USB `bcdDevice` descriptor field
-/// (high byte major, low byte minor). Phase 2 replaces this with the full
-/// semantic version read over the vendor protocol.
-fn firmware_coarse(bcd: u16) -> String {
-    format!("{}.{}", bcd >> 8, bcd & 0xff)
+/// The firmware version: the full `major.minor.patch` (+ git short hash, + a
+/// `.dirty` marker) read over the vendor protocol, or, when the device did not
+/// answer, the coarse `bcdDevice` from the USB descriptor as a fallback.
+fn firmware_version(c: &ConnectedDevice) -> String {
+    if let Some(i) = &c.report.info {
+        let mut s = format!("{}.{}.{}", i.fw_major, i.fw_minor, i.fw_patch);
+        if let Some(git) = i.git_short_str().filter(|g| !g.is_empty()) {
+            s.push_str("+g");
+            s.push_str(git);
+        }
+        if i.fw_dirty {
+            s.push_str(".dirty");
+        }
+        s
+    } else {
+        format!("{}.{}", c.info.bcd_device >> 8, c.info.bcd_device & 0xff)
+    }
+}
+
+/// The Storage section: total and used (or "No SD card", or "unknown" when the
+/// device did not report free space / did not answer). Plain labels: this is a
+/// dev-only diagnostics surface, not a shipped view.
+fn storage_section(c: &ConnectedDevice, p: &Palette) -> El {
+    let section = col()
+        .gap(space::SM)
+        .child(text("Storage").font(type_::SECTION).color(p.text_secondary));
+    match &c.report.storage {
+        None => section.child(info_row("SD card".to_string(), "unknown".to_string(), p)),
+        Some(s) if !s.present => {
+            section.child(info_row("SD card".to_string(), "No SD card".to_string(), p))
+        }
+        Some(s) => {
+            let used = match s.used() {
+                Some(used) => format_bytes(used),
+                None => "unknown".to_string(),
+            };
+            section
+                .child(info_row(
+                    "Total".to_string(),
+                    format_bytes(s.total_bytes),
+                    p,
+                ))
+                .child(info_row("Used".to_string(), used, p))
+        }
+    }
+}
+
+/// A compact diagnostics line from the device's status flags, or `None` when the
+/// device did not report any. Dev-only surface, so the labels are plain text.
+fn diagnostics_line(c: &ConnectedDevice) -> Option<String> {
+    let s = c.report.status.as_ref()?;
+    let mut parts: Vec<&str> = Vec::new();
+    if s.sd_mounted {
+        parts.push("SD mounted");
+    }
+    if s.usb_mass_storage_active {
+        parts.push("USB drive active");
+    }
+    if s.filesystem_error {
+        parts.push("filesystem error");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+/// Human-readable byte count for the dev diagnostics panel (decimal units).
+fn format_bytes(n: u64) -> String {
+    const GB: u64 = 1_000_000_000;
+    const MB: u64 = 1_000_000;
+    if n >= GB {
+        format!("{:.1} GB", n as f64 / GB as f64)
+    } else if n >= MB {
+        format!("{:.1} MB", n as f64 / MB as f64)
+    } else {
+        format!("{n} B")
+    }
 }

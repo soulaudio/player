@@ -3664,12 +3664,17 @@ dependencies = [
  "soul-audio-playlist",
  "soul-audio-server",
  "soul-player-backend",
+ "soul-usb-protocol",
  "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
  "unicode-normalization",
 ]
+
+[[package]]
+name = "soul-usb-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "spin"

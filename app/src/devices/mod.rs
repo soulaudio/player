@@ -34,14 +34,17 @@ pub(crate) enum DevicesState {
     Connected(ConnectedDevice),
 }
 
-/// A connected, recognised device: its kind (from the registry) and the live
-/// USB identity read from the device.
+/// A connected, recognised device: its kind (from the registry), the cached USB
+/// identity, and whatever the vendor protocol returned (version, storage,
+/// diagnostics; see [`hardware::DeviceReport`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConnectedDevice {
     /// Which recognised hardware this is.
     pub(crate) kind: DeviceKind,
     /// The device's cached USB identity (ids, version, strings).
     pub(crate) info: HardwareInfo,
+    /// The live vendor-protocol report (version, storage, diagnostics).
+    pub(crate) report: hardware::DeviceReport,
 }
 
 impl DevicesState {
@@ -50,9 +53,9 @@ impl DevicesState {
     /// `Disconnected` clears the state only when it is the device on show.
     pub(crate) fn apply(&mut self, event: HardwareEvent) {
         match event {
-            HardwareEvent::Connected(info) => {
+            HardwareEvent::Connected(info, report) => {
                 if let Some(kind) = registry::match_device(info.vid, info.pid) {
-                    *self = DevicesState::Connected(ConnectedDevice { kind, info });
+                    *self = DevicesState::Connected(ConnectedDevice { kind, info, report });
                 }
             }
             HardwareEvent::Disconnected(info) => {
@@ -124,7 +127,10 @@ mod tests {
     fn connecting_a_known_device_shows_it() {
         let mut s = DevicesState::default();
         assert_eq!(s, DevicesState::Disconnected);
-        s.apply(HardwareEvent::Connected(info(0x1209, 0x0001, "ABC")));
+        s.apply(HardwareEvent::Connected(
+            info(0x1209, 0x0001, "ABC"),
+            hardware::DeviceReport::default(),
+        ));
         let shown = s.connected().expect("the known device is shown");
         assert_eq!(shown.kind.name, "Soul Audio Listener");
         assert_eq!(shown.info.serial.as_deref(), Some("ABC"));
@@ -133,14 +139,20 @@ mod tests {
     #[test]
     fn an_unknown_device_is_ignored() {
         let mut s = DevicesState::default();
-        s.apply(HardwareEvent::Connected(info(0x1209, 0x9999, "ABC")));
+        s.apply(HardwareEvent::Connected(
+            info(0x1209, 0x9999, "ABC"),
+            hardware::DeviceReport::default(),
+        ));
         assert_eq!(s, DevicesState::Disconnected);
     }
 
     #[test]
     fn disconnecting_the_shown_device_clears_it() {
         let mut s = DevicesState::default();
-        s.apply(HardwareEvent::Connected(info(0x1209, 0x0001, "ABC")));
+        s.apply(HardwareEvent::Connected(
+            info(0x1209, 0x0001, "ABC"),
+            hardware::DeviceReport::default(),
+        ));
         s.apply(HardwareEvent::Disconnected(info(0x1209, 0x0001, "ABC")));
         assert_eq!(s, DevicesState::Disconnected);
     }
@@ -148,7 +160,10 @@ mod tests {
     #[test]
     fn a_different_unit_disconnecting_leaves_the_shown_one() {
         let mut s = DevicesState::default();
-        s.apply(HardwareEvent::Connected(info(0x1209, 0x0001, "ABC")));
+        s.apply(HardwareEvent::Connected(
+            info(0x1209, 0x0001, "ABC"),
+            hardware::DeviceReport::default(),
+        ));
         s.apply(HardwareEvent::Disconnected(info(0x1209, 0x0001, "XYZ")));
         assert!(matches!(s, DevicesState::Connected(_)));
     }

@@ -138,6 +138,11 @@ nusb = "0.2"
 # without a full async runtime. Pure Rust; keeps the no-external-toolchain
 # invariant intact.
 futures-lite = "2"
+# The shared device vendor USB protocol (#105). TEMPORARY local path dep for the
+# device-manager end-to-end bring-up (Phase 2c): before this branch merges the
+# crate moves to its shared home (soulaudio/core or a dedicated repo) and this
+# becomes a git dependency. Device side lives in the listener repo.
+soul-usb-protocol = { path = "D:/dev/soulaudio/listener/.claude/worktrees/feat+usb-device-identity/dap/usb-protocol" }
 
 # On Windows, also pull in the WASAPI exclusive / bit-perfect output backend.
 # Cargo unions features across this and the base dependency, so the host builds

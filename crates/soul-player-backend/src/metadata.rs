@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagItem};
 use serde::{Deserialize, Serialize};
 
 use crate::types::TrackView;
@@ -517,8 +517,29 @@ fn guard_target(path: &Path) -> Result<(), String> {
 enum TagOp {
     /// Set (replace) the item for this key to the given text.
     Set(ItemKey, String),
+    /// Replace the item for this key with SEVERAL values (native multi-value: a
+    /// repeated frame / NUL-list in ID3v2.4, repeated `ARTIST=` in Vorbis), so
+    /// multiple artists round-trip as distinct values rather than one blob.
+    SetMulti(ItemKey, Vec<String>),
     /// Remove every item for this key.
     Remove(ItemKey),
+}
+
+/// Whether a field is written as NATIVE multi-value tag frames (one per value)
+/// rather than a single string: multiple artists / album-artists are distinct
+/// tag values. (Genre stays a single value - the catalog splits it on scan.)
+fn is_tag_multi(field: MetaField) -> bool {
+    matches!(field, MetaField::Artist | MetaField::AlbumArtist)
+}
+
+/// Split a normalized multi-value string ("A; B") into its trimmed non-empty
+/// parts, for a native multi-value write.
+fn split_multi(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// Translate `fields` into `lofty` ops, mapping each [`MetaField`] to its lofty
@@ -548,6 +569,12 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
                     .parse::<u32>()
                     .map_err(|_| format!("{} must be a number, got {v:?}", field.as_key()))?;
                 ops.push(TagOp::Set(key, n.to_string()));
+            }
+            // Artists / album-artists: write each as its own tag value so multiple
+            // round-trip as distinct artists. A single value still goes through
+            // SetMulti (one-element list), which is equivalent to Set.
+            Some(v) if is_tag_multi(*field) => {
+                ops.push(TagOp::SetMulti(key, split_multi(v)));
             }
             Some(v) => ops.push(TagOp::Set(key, v.clone())),
         }
@@ -581,6 +608,15 @@ fn edit_tags(path: &Path, ops: &[TagOp]) -> Result<(), String> {
             TagOp::Set(key, text) => {
                 let _ = tag.insert_text(*key, text.clone());
             }
+            TagOp::SetMulti(key, values) => {
+                // Replace all existing items for the key, then add one item per
+                // value: lofty serializes these to each format's native multi-value
+                // (NUL-list v2.4 frame, repeated Vorbis field, multi MP4 atom).
+                tag.remove_key(*key);
+                for v in values {
+                    tag.push(TagItem::new(*key, ItemValue::Text(v.clone())));
+                }
+            }
             TagOp::Remove(key) => tag.remove_key(*key),
         }
     }
@@ -613,9 +649,17 @@ fn verify_fields(path: &Path, fields: &[(MetaField, Option<String>)]) -> Result<
 fn field_reads_back(tags: &soul_audio_tags::Tags, field: MetaField, want: Option<&str>) -> bool {
     match field {
         MetaField::Title => tags.title.as_deref() == want,
-        MetaField::Artist => tags.artist.as_deref() == want,
+        // Artists / album-artists are written as native multi-value, so verify the
+        // full list of values (one per artist), not just the display string.
+        MetaField::Artist => match want {
+            None => tags.artist_values.is_empty(),
+            Some(w) => tags.artist_values == split_multi(w),
+        },
         MetaField::Album => tags.album.as_deref() == want,
-        MetaField::AlbumArtist => tags.album_artist.as_deref() == want,
+        MetaField::AlbumArtist => match want {
+            None => tags.album_artist_values.is_empty(),
+            Some(w) => tags.album_artist_values == split_multi(w),
+        },
         MetaField::Year => match want {
             None => tags.date.is_none() && tags.original_date.is_none(),
             Some(w) => {
@@ -989,6 +1033,37 @@ mod tests {
             audio_payload(&work),
             original_payload,
             "a tag rewrite must not touch the audio payload"
+        );
+    }
+
+    /// FLAC: writing multiple artists stores them as DISTINCT tag values (native
+    /// multi-value, repeated `ARTIST=`), so the in-house reader surfaces them as a
+    /// list - not one "A; B" blob - and the verify step accepts the round-trip.
+    #[test]
+    fn embed_flac_writes_multiple_artists_as_distinct_values() {
+        let work = staged("embed_flac_multi", "meta.flac");
+        let report = EmbedWriter { make_backup: false }
+            .apply(&[TrackEdit {
+                audio_key: 1,
+                path: work.clone(),
+                fields: vec![(MetaField::Artist, Some("Artist A; Artist B".to_owned()))],
+            }])
+            .expect("the batch persists");
+        assert_eq!(
+            report.applied, 1,
+            "the multi-value write verifies its round-trip: {:?}",
+            report.failed
+        );
+        let tags = read_tags(&work);
+        assert_eq!(
+            tags.artist_values,
+            vec!["Artist A".to_owned(), "Artist B".to_owned()],
+            "the two artists round-trip as distinct values"
+        );
+        assert_eq!(
+            tags.artist.as_deref(),
+            Some("Artist A"),
+            "the display string is the first artist"
         );
     }
 

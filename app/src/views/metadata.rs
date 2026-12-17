@@ -341,6 +341,15 @@ pub(crate) fn submit_meta_edit(s: &mut State) {
     commit_meta_edit(s);
 }
 
+/// (All tracks) cancel the live inline edit WITHOUT committing: Esc reverts the
+/// cell to its stored value by dropping the in-progress draft (the manual map is
+/// untouched, so the cell shows whatever it showed before the edit started).
+pub(crate) fn cancel_meta_edit(s: &mut State) {
+    s.metadata_mgr.editing = None;
+    s.metadata_group_edit = None;
+    s.metadata_token_target = None;
+}
+
 /// (All tracks) start renaming an album group header: commit any other edit, then
 /// seed the shared buffer with the current album and record the group's library
 /// indices (every track the new name will be written to).
@@ -930,7 +939,15 @@ fn all_tracks_group_header(
                     .min_w(0.0)
                     .color(p.fg)
                     .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
-                    .on_submit(|s: &mut State, _tx| commit_group_edit(s)),
+                    .on_submit(|s: &mut State, _tx| commit_group_edit(s))
+                    .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
+                        if matches!(ev.key, rune::Key::Escape) {
+                            cancel_meta_edit(s);
+                            true
+                        } else {
+                            false
+                        }
+                    }),
             )
     } else {
         let seed = label.clone();
@@ -1307,7 +1324,17 @@ fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackV
             .color(p.fg)
             .invalid(invalid)
             .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
-            .on_submit(|s: &mut State, _tx| submit_meta_edit(s));
+            .on_submit(|s: &mut State, _tx| submit_meta_edit(s))
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx| {
+                // Esc reverts the edit (drop the draft) instead of leaving a blurred
+                // half-edit; consume it so the input does not also blur oddly.
+                if matches!(ev.key, rune::Key::Escape) {
+                    cancel_meta_edit(s);
+                    true
+                } else {
+                    false
+                }
+            });
         if field.is_multi_value() {
             // Hint the separator convention when editing an empty multi-value cell.
             input = input.placeholder(t!("metadata.multiHint").to_string(), p.text_secondary);
@@ -2654,6 +2681,40 @@ mod tests {
         assert_eq!(
             rt.state.metadata_mgr.manual_value(2, UiField::Album),
             Some("New Album")
+        );
+    }
+
+    /// e2e: Escape while editing a cell cancels the edit (exits the editor without
+    /// committing the draft) rather than leaving a blurred half-edit.
+    #[test]
+    fn escape_cancels_a_cell_edit() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        use rune::{Key, KeyEvent, Mods};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Keep Me",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // Start editing the Title (the input focuses), then press Escape.
+        click(&mut rt, "meta-edit-1-title");
+        assert_eq!(rt.state.metadata_mgr.editing, Some((1, UiField::Title)));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.metadata_mgr.editing, None, "Esc exits the editor");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            None,
+            "the edit was not committed"
         );
     }
 

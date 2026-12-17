@@ -3157,6 +3157,45 @@ mod tests {
         );
     }
 
+    /// e2e: the All-tracks bulk bar's "Set artist" writes the typed value to every
+    /// selected track at once (the selection survives for setting another field).
+    #[test]
+    fn bulk_set_field_writes_to_every_selected_track() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(3, "Three", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        // Select tracks 1 and 2 (leave 3 unselected); pre-set the bulk value.
+        s.metadata_mgr.toggle_selected(1);
+        s.metadata_mgr.toggle_selected(2);
+        s.metadata_bulk_buf = rune::TextEdit::new("The Collective");
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("metadata-bulk-bar").is_some(),
+            "the bulk bar shows while tracks are selected"
+        );
+        click(&mut rt, "meta-bulk-set-artist");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Artist),
+            Some("The Collective")
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(2, UiField::Artist),
+            Some("The Collective")
+        );
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(3, UiField::Artist),
+            None,
+            "an unselected track is untouched"
+        );
+    }
+
     /// Applying a field to the album writes this track's value to every track in
     /// the SAME album, leaving other albums untouched.
     #[test]

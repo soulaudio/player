@@ -399,8 +399,27 @@ impl MetadataWrite for EmbedWriter {
     /// batch, so the returned `Ok` means "the batch ran", not "every file was
     /// written". The `path` of each [`TrackEdit`] names the file to stamp.
     fn apply(&mut self, edits: &[TrackEdit]) -> io::Result<WriteReport> {
+        // No cancellation requested: run with a flag that is never set.
+        self.apply_cancellable(edits, &core::sync::atomic::AtomicBool::new(false))
+    }
+}
+
+impl EmbedWriter {
+    /// Like [`apply`](MetadataWrite::apply) but checks `cancel` before each file,
+    /// so a long batch can be stopped part-way. Files already written STAY written
+    /// (each is an atomic, verified replace, undoable via its `.bak`); the returned
+    /// report counts exactly those. The remaining edits are simply skipped.
+    pub fn apply_cancellable(
+        &mut self,
+        edits: &[TrackEdit],
+        cancel: &core::sync::atomic::AtomicBool,
+    ) -> io::Result<WriteReport> {
+        use core::sync::atomic::Ordering;
         let mut report = WriteReport::default();
         for edit in edits {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             match self.apply_one(edit) {
                 Ok(()) => report.applied += 1,
                 Err(reason) => report.failed.push((edit.audio_key, reason)),
@@ -408,9 +427,7 @@ impl MetadataWrite for EmbedWriter {
         }
         Ok(report)
     }
-}
 
-impl EmbedWriter {
     /// Apply one edit end-to-end (guard -> copy -> edit -> verify -> commit).
     /// Returns the human-readable reason on any per-track failure; the original
     /// file is never left modified on an `Err`.
@@ -770,6 +787,27 @@ mod tests {
             view.inferred,
             field_bits::ARTIST,
             "only the overridden field's inferred bit clears"
+        );
+    }
+
+    #[test]
+    fn embed_apply_cancellable_stops_before_touching_files_when_cancelled() {
+        // A cancel flag that is already set: the loop must break before the first
+        // file is touched, so a bogus path is never opened.
+        let cancel = core::sync::atomic::AtomicBool::new(true);
+        let mut writer = EmbedWriter { make_backup: false };
+        let edits = vec![TrackEdit {
+            audio_key: 1,
+            path: PathBuf::from("/this/path/does/not/exist.flac"),
+            fields: vec![(MetaField::Title, Some("X".to_string()))],
+        }];
+        let report = writer
+            .apply_cancellable(&edits, &cancel)
+            .expect("the batch returns Ok even when cancelled");
+        assert_eq!(report.applied, 0, "a pre-set cancel skips every file");
+        assert!(
+            report.failed.is_empty(),
+            "nothing was attempted, so nothing failed"
         );
     }
 

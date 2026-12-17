@@ -1003,6 +1003,10 @@ struct State {
     /// the memoized album/artist/track/genre groupings even when the change
     /// touches only a few tracks the fingerprint's sampling would otherwise miss.
     pub(crate) metadata_apply_gen: u64,
+    /// Cancel flag for an in-flight embed Apply: the footer's Cancel button sets
+    /// it, the host's `apply_metadata_edits_cancellable` checks it between files.
+    /// An `Arc` so the apply worker thread shares it with the UI thread.
+    pub(crate) metadata_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Settings -> Music Data: the Metadata Manager's default write destination,
     /// seeded into `metadata_mgr.dest` once, at [`State::new`]. Persisted; changing
     /// it never touches an already-open review session's live choice (only the
@@ -1994,6 +1998,7 @@ impl State {
                 ..metadata_manager::MetadataManager::default()
             },
             metadata_apply_gen: 0,
+            metadata_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metadata_default_dest: config::load_metadata_default_dest(),
             metadata_embed_backup: config::load_metadata_embed_backup(),
             metadata_fill_only: false,
@@ -5830,18 +5835,26 @@ fn spawn_metadata_apply(s: &mut State) {
     s.metadata_mgr.applying = true;
     // Clear any stale toast from a previous apply so only this run's result shows.
     s.metadata_mgr.apply_notice = None;
+    // Fresh cancel flag for this run; the Cancel button sets it, the host checks
+    // it between files. Shared with the worker thread via the Arc.
+    s.metadata_cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let cancel = s.metadata_cancel.clone();
     match s.app_handle.clone() {
         Some(handle) => {
             let host = s.host.clone();
             std::thread::spawn(move || {
-                let result = host.apply_metadata_edits(&edits, dest, keep_backup);
+                let result =
+                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     finish_apply(s, result);
                 });
             });
         }
         None => {
-            let result = s.host.apply_metadata_edits(&edits, dest, keep_backup);
+            let result =
+                s.host
+                    .apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
             finish_apply(s, result);
         }
     }

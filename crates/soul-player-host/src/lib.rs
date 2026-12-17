@@ -3855,12 +3855,31 @@ impl PlayerHandle {
         dest: MetaDest,
         keep_backup: bool,
     ) -> std::io::Result<WriteReport> {
+        self.apply_metadata_edits_cancellable(
+            edits,
+            dest,
+            keep_backup,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Like [`apply_metadata_edits`](Self::apply_metadata_edits) but `cancel` can
+    /// stop an in-flight embed batch between files (the overlay is a single atomic
+    /// write and ignores it). Files already embedded stay written; the report
+    /// counts them, and the next rescan picks them up.
+    pub fn apply_metadata_edits_cancellable(
+        &self,
+        edits: &[TrackEdit],
+        dest: MetaDest,
+        keep_backup: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<WriteReport> {
         match dest {
             MetaDest::Overlay => self.apply_overlay_edits(edits),
-            MetaDest::Embed => self.apply_embed_edits(edits, keep_backup),
+            MetaDest::Embed => self.apply_embed_edits(edits, keep_backup, cancel),
             MetaDest::Both => {
                 self.apply_overlay_edits(edits)?;
-                self.apply_embed_edits(edits, keep_backup)
+                self.apply_embed_edits(edits, keep_backup, cancel)
             }
         }
     }
@@ -3881,14 +3900,16 @@ impl PlayerHandle {
         &self,
         edits: &[TrackEdit],
         keep_backup: bool,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> std::io::Result<WriteReport> {
         // A destructive write to the user's files optionally keeps a `.bak` of each
         // original (the write is otherwise irreversible, unlike the overlay); the
-        // caller chooses via the apply flow's keep-backup toggle.
+        // caller chooses via the apply flow's keep-backup toggle. `cancel` stops the
+        // batch between files (those already written stay, undoable via their .bak).
         let report = EmbedWriter {
             make_backup: keep_backup,
         }
-        .apply(edits)?;
+        .apply_cancellable(edits, cancel)?;
         // Re-read the touched roots so the projection picks up the fresh on-disk
         // tags; the overlay (if any) still layers over them, keyed by audio_key,
         // which a metadata-only retag leaves unchanged.

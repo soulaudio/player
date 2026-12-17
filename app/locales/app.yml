@@ -481,6 +481,13 @@ metadata.applying:
   zh: '正在应用…'
   cs: 'Používání…'
   ja: '適用中…'
+metadata.cancel:
+  en: 'Cancel'
+  de: 'Abbrechen'
+  es: 'Cancelar'
+  zh: '取消'
+  cs: 'Zrušit'
+  ja: 'キャンセル'
 metadata.dest.label:
   en: 'Write to'
   de: 'Schreiben nach'

@@ -1713,32 +1713,45 @@ fn footer(s: &State, p: &Palette) -> El {
     // The destination picker sizes to its three segments (a flexible spacer
     // pushes Apply to the right edge), rather than stretching the segmented bar
     // across the whole footer; the hint sits on its own line below.
-    footer
-        .child(
-            row()
-                .key("metadata-footer-actions")
-                .center_y()
-                .gap(space::LG)
-                .flex_wrap()
-                .child(dest_control(p, dest))
-                .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0))
-                .child(action_btn(
-                    "metadata-apply",
-                    Some(&icons::CHECK),
-                    apply_label,
-                    true,
-                    apply_enabled,
-                    p,
-                    crate::request_metadata_apply,
-                )),
-        )
-        .child(
-            text(dest_hint(dest))
-                .key("metadata-dest-hint")
-                .font(type_::CAPTION)
-                .color(p.text_secondary)
-                .wrap(),
-        )
+    let mut actions = row()
+        .key("metadata-footer-actions")
+        .center_y()
+        .gap(space::LG)
+        .flex_wrap()
+        .child(dest_control(p, dest))
+        .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0));
+    // While a batch is in flight, offer to stop it (useful for a long embed write;
+    // the overlay is one atomic write and finishes before this could be pressed).
+    if applying {
+        actions = actions.child(action_btn(
+            "metadata-cancel",
+            Some(&icons::X),
+            t!("metadata.cancel").to_string(),
+            false,
+            true,
+            p,
+            |s: &mut State| {
+                s.metadata_cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+        ));
+    }
+    actions = actions.child(action_btn(
+        "metadata-apply",
+        Some(&icons::CHECK),
+        apply_label,
+        true,
+        apply_enabled,
+        p,
+        crate::request_metadata_apply,
+    ));
+    footer.child(actions).child(
+        text(dest_hint(dest))
+            .key("metadata-dest-hint")
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .wrap(),
+    )
 }
 
 /// The per-apply write options above the destination/Apply row: the conflict

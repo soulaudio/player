@@ -1,51 +1,83 @@
 //! The dev-only hardware device manager dialog (opened by the Device button next
-//! to the Settings gear). A standard scrim dialog: when a recognised Soul Audio
-//! device is connected it shows the device's identity, otherwise it prompts the
-//! user to connect one. Diagnostics, firmware update, and import are later phases.
+//! to the Settings gear). A scrim dialog with a top-right close (X), a
+//! connection status badge, and, when connected, the device's identity, firmware
+//! version, storage (with a fullness bar), and diagnostics read live over the
+//! vendor protocol. Dismissed by the X, an outside press, or Escape.
 //!
 //! The view reads only `State.devices` / `State.devices_open`; the USB transport
 //! and state live in `crate::devices`.
 #![forbid(unsafe_code)]
 
-use rune::{Align, El, col, row, text};
+use rune::{Align, Cursor, El, col, el, icon, row, text};
 
 use crate::State;
 use crate::devices::ConnectedDevice;
 use crate::theme::Palette;
-use crate::ui::{space, type_};
-use crate::views::dialog;
+use crate::ui::{fx, radius, space, type_};
+use crate::views::{dialog, icons};
 
-/// The device manager overlay: `None` unless the dialog is open. A scrim dialog
-/// dismissed by its Close button, an outside press, or Escape.
+/// The device manager overlay: `None` unless the dialog is open.
 pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
     if !s.devices_open {
         return None;
     }
     let connected = s.devices.connected();
+    // The product name is a brand string from the registry, not a localized key.
     let title = match connected {
-        // The product name is a brand string from the registry, not a localized key.
         Some(c) => c.kind.name.to_owned(),
         None => t!("device.title").to_string(),
     };
-    let subtitle = connected.map(|_| t!("device.connected").to_string());
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(space::MD)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(space::XXS)
+                .child(text(title).font(type_::HEADING).color(p.fg).wrap())
+                .child(status_badge(connected.is_some(), p)),
+        )
+        .child(close_x(p));
     let body = match connected {
         Some(c) => connected_body(c, p),
         None => disconnected_body(p),
     };
     let panel = dialog::card("device", dialog::W_MD, p)
-        .child(dialog::heading(title, subtitle, p))
-        .child(body)
-        .child(dialog::footer(vec![dialog::button(
-            "device-close",
-            t!("device.close").to_string(),
-            false,
-            true,
-            p,
-            |s: &mut State| s.devices_open = false,
-        )]));
+        .child(header)
+        .child(body);
     Some(dialog::scrim("device", panel, |s: &mut State| {
         s.devices_open = false;
     }))
+}
+
+/// A small status badge: a colored dot plus a Connected / Not connected label.
+fn status_badge(connected: bool, p: &Palette) -> El {
+    let (dot, label) = if connected {
+        (p.online, t!("device.connected").to_string())
+    } else {
+        (p.text_secondary, t!("device.disconnected").to_string())
+    };
+    row()
+        .center_y()
+        .gap(space::XS)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+        .child(text(label).font(type_::CAPTION).color(p.text_secondary))
+}
+
+/// The top-right close button.
+fn close_x(p: &Palette) -> El {
+    el().key("device-close-x")
+        .role("button")
+        .label(t!("device.close").to_string())
+        .focusable(true)
+        .padding(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .press(p.fg.alpha(fx::PRESS))
+        .on_press(|s: &mut State| s.devices_open = false)
+        .child(icon(&icons::CLOSE, 16.0).color(p.text_secondary))
 }
 
 /// The empty state: a prompt to plug a device in.
@@ -67,8 +99,8 @@ fn disconnected_body(p: &Palette) -> El {
 }
 
 /// The connected state: identity, firmware version, storage, and diagnostics
-/// read live from the device over the vendor protocol (falling back to the USB
-/// descriptor when the device did not answer).
+/// read live from the device (falling back to the USB descriptor when the device
+/// did not answer the vendor protocol).
 fn connected_body(c: &ConnectedDevice, p: &Palette) -> El {
     let mut ident = col().gap(space::SM);
     if let Some(manufacturer) = &c.info.manufacturer {
@@ -137,9 +169,9 @@ fn firmware_version(c: &ConnectedDevice) -> String {
     }
 }
 
-/// The Storage section: total and used (or "No SD card", or "unknown" when the
-/// device did not report free space / did not answer). Plain labels: this is a
-/// dev-only diagnostics surface, not a shipped view.
+/// The Storage section: total, used (with a percentage and a fullness bar when
+/// the device reports free space), or "No SD card" / "unknown". Plain labels:
+/// this is a dev-only diagnostics surface, not a shipped view.
 fn storage_section(c: &ConnectedDevice, p: &Palette) -> El {
     let section = col()
         .gap(space::SM)
@@ -150,19 +182,40 @@ fn storage_section(c: &ConnectedDevice, p: &Palette) -> El {
             section.child(info_row("SD card".to_string(), "No SD card".to_string(), p))
         }
         Some(s) => {
-            let used = match s.used() {
-                Some(used) => format_bytes(used),
-                None => "unknown".to_string(),
-            };
-            section
-                .child(info_row(
-                    "Total".to_string(),
-                    format_bytes(s.total_bytes),
-                    p,
-                ))
-                .child(info_row("Used".to_string(), used, p))
+            let section = section.child(info_row(
+                "Total".to_string(),
+                format_bytes(s.total_bytes),
+                p,
+            ));
+            match s.used() {
+                Some(used) if s.total_bytes > 0 => {
+                    let frac = (used as f64 / s.total_bytes as f64).clamp(0.0, 1.0) as f32;
+                    let pct = (frac * 100.0).round() as u32;
+                    section
+                        .child(info_row(
+                            "Used".to_string(),
+                            format!("{} ({pct}%)", format_bytes(used)),
+                            p,
+                        ))
+                        .child(fullness_bar(frac, p))
+                }
+                _ => section.child(info_row("Used".to_string(), "unknown".to_string(), p)),
+            }
         }
     }
+}
+
+/// A horizontal fullness bar: `frac` of the width filled with the accent, the
+/// remainder muted.
+fn fullness_bar(frac: f32, p: &Palette) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    row()
+        .w_full()
+        .h(6.0)
+        .radius(radius::XS)
+        .fill(p.muted)
+        .child(el().grow(frac).radius(radius::XS).fill(p.primary))
+        .child(el().grow(1.0 - frac))
 }
 
 /// A compact diagnostics line from the device's status flags, or `None` when the

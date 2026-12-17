@@ -4898,6 +4898,13 @@ device.connected:
   zh: '已连接'
   cs: 'Připojeno'
   ja: '接続済み'
+device.disconnected:
+  en: 'Not connected'
+  de: 'Nicht verbunden'
+  es: 'No conectado'
+  zh: '未连接'
+  cs: 'Nepřipojeno'
+  ja: '未接続'
 device.empty:
   en: 'Connect a Soul Audio device'
   de: 'Soul Audio-Gerät verbinden'

@@ -106,6 +106,10 @@ pub static DEVICE: Icon = stroke_icon!(
     r#"<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>"#
 );
 
+/// Lucide "x": a close glyph, for the top-right dismiss button on dialogs.
+/// Source: lucide.dev/icons/x.
+pub static CLOSE: Icon = stroke_icon!("x", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
+
 /// lucide `clock` : the detail hero's "{n} tracks, {duration}" meta marker.
 pub static CLOCK: Icon = stroke_icon!(
     "clock",

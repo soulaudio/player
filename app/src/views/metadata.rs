@@ -288,6 +288,7 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
 /// and record which `(audio_key, field)` is live.
 pub(crate) fn begin_meta_edit(s: &mut State, key: u64, field: UiField, current: &str) {
     commit_meta_edit(s);
+    s.metadata_token_target = None;
     s.metadata_edit_buf = rune::TextEdit::new(current);
     s.metadata_edit_buf.focused = true;
     s.metadata_mgr.editing = Some((key, field));
@@ -945,8 +946,13 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
 }
 
 /// A "Field   [editable value]" line for the All-tracks compact layout and detail
-/// panel: the field name over a fixed floor width, then the editable cell.
+/// panel: the field name over a fixed floor width, then the editable cell. A
+/// multi-value field (artist / album-artist / genre) edits as a chip token
+/// field; the rest as a single text cell.
 fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+    if field.is_multi_value() {
+        return labelled_token_row(p, s, key, field, track);
+    }
     row()
         .center_y()
         .gap(space::MD)
@@ -958,6 +964,80 @@ fn labelled_edit_row(p: &Palette, s: &State, key: u64, field: UiField, track: &T
                 .min_w(space::XXL * 3.0),
         )
         .child(current_cell(p, s, key, field, track))
+}
+
+/// (All tracks, multi-value fields) a labelled TOKEN editor: the current values
+/// as removable chips plus an inline add-input, instead of a single text cell.
+/// Add / remove each normalize + record one undo step.
+fn labelled_token_row(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
+    use crate::metadata_manager::MULTI_SEP;
+    let values = field_values(s, key, field, track);
+    let active = s.metadata_token_target == Some((key, field));
+    let add_label = t!("metadata.addValue", field => field_label(field)).to_string();
+    let tok_key = format!("meta-tok-{key}-{}", field_slug(field));
+    let add_vals = values.clone();
+    let rm_vals = values.clone();
+    row()
+        .center_y()
+        .gap(space::MD)
+        .min_w(0.0)
+        .items_start()
+        .child(
+            text(field_label(field))
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .min_w(space::XXL * 3.0),
+        )
+        .child(crate::views::form::token_field(
+            &tok_key,
+            &values,
+            &s.metadata_token_buf,
+            active,
+            add_label,
+            p,
+            // Begin: commit any scalar cell edit, then focus this token input.
+            move |s: &mut State| {
+                commit_meta_edit(s);
+                s.metadata_token_target = Some((key, field));
+                s.metadata_token_buf = rune::TextEdit::new("");
+            },
+            // Add: append the typed value, normalize, record one undo step.
+            move |s: &mut State| {
+                let add = s.metadata_token_buf.text.trim().to_string();
+                if !add.is_empty() {
+                    let mut v = add_vals.clone();
+                    v.push(add);
+                    s.metadata_mgr.set_manual(key, field, v.join(MULTI_SEP));
+                    s.metadata_mgr.push_history();
+                }
+                s.metadata_token_buf = rune::TextEdit::new("");
+            },
+            // Remove(i): drop that chip, normalize, record one undo step.
+            move |s: &mut State, i: usize| {
+                let mut v = rm_vals.clone();
+                if i < v.len() {
+                    v.remove(i);
+                }
+                s.metadata_mgr.set_manual(key, field, v.join(MULTI_SEP));
+                s.metadata_mgr.push_history();
+            },
+            |s: &mut State| &mut s.metadata_token_buf,
+        ))
+}
+
+/// The current multi-value list for a cell: the manual override if present, else
+/// the track's own value, split on `;` into trimmed non-empty parts.
+fn field_values(s: &State, key: u64, field: UiField, track: &TrackView) -> Vec<String> {
+    let raw = s
+        .metadata_mgr
+        .manual_value(key, field)
+        .map(str::to_string)
+        .or_else(|| field.value_of(track))
+        .unwrap_or_default();
+    raw.split(';')
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// (All tracks) one editable field cell: shows the current value (a manual edit
@@ -2067,6 +2147,50 @@ mod tests {
             rt.state.metadata_mgr.has_pending_edits(),
             "the normalized edit is pending for Apply"
         );
+    }
+
+    /// e2e: a multi-value field renders its values as removable chips plus an
+    /// add button; clicking a chip's x drops that value, and "+ Add" focuses the
+    /// token input for this exact field.
+    #[test]
+    fn token_field_renders_chips_removes_on_x_and_activates_add() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.expanded.insert(1);
+        s.metadata_mgr
+            .set_manual(1, UiField::Artist, "Artist A; Artist B".into());
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("meta-tok-1-artist-chip-0").is_some(),
+            "chip 0 renders"
+        );
+        assert!(
+            rt.find("meta-tok-1-artist-chip-1").is_some(),
+            "chip 1 renders"
+        );
+        assert!(
+            rt.find("meta-tok-1-artist-add").is_some(),
+            "the + Add button renders"
+        );
+        // Removing chip 0 drops Artist A, leaving Artist B.
+        click(&mut rt, "meta-tok-1-artist-chip-0-x");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Artist),
+            Some("Artist B"),
+        );
+        // + Add focuses this field's token input.
+        click(&mut rt, "meta-tok-1-artist-add");
+        assert_eq!(rt.state.metadata_token_target, Some((1, UiField::Artist)));
     }
 
     /// A view that tolerates a closed modal (an inert keyed node), so a test can

@@ -1734,6 +1734,12 @@ struct State {
     /// (All tracks) the value typed into the bulk "Set field" bar, applied to every
     /// selected track at once. On State for the same reason as `metadata_search`.
     pub(crate) metadata_bulk_buf: rune::TextEdit,
+    /// (All tracks) the "add a value" draft for the multi-value token field
+    /// (artists / genres), and which `(audio_key, field)` token field it belongs
+    /// to. Kept separate from `metadata_edit_buf` (the inline scalar cell) because
+    /// a token add APPENDS a chip rather than replacing the whole value.
+    pub(crate) metadata_token_buf: rune::TextEdit,
+    pub(crate) metadata_token_target: Option<(u64, crate::metadata_manager::UiField)>,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2180,6 +2186,8 @@ impl State {
             metadata_search: rune::TextEdit::new(""),
             metadata_edit_buf: rune::TextEdit::new(""),
             metadata_bulk_buf: rune::TextEdit::new(""),
+            metadata_token_buf: rune::TextEdit::new(""),
+            metadata_token_target: None,
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),

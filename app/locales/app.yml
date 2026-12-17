@@ -341,6 +341,20 @@ metadata.multiHint:
   zh: '用 ; 分隔多个'
   cs: 'Více oddělte pomocí ;'
   ja: '複数は ; で区切ります'
+metadata.addValue:
+  en: 'Add %{field}'
+  de: '%{field} hinzufügen'
+  es: 'Añadir %{field}'
+  zh: '添加%{field}'
+  cs: 'Přidat %{field}'
+  ja: '%{field}を追加'
+form.removeToken:
+  en: 'Remove %{value}'
+  de: '%{value} entfernen'
+  es: 'Quitar %{value}'
+  zh: '移除%{value}'
+  cs: 'Odebrat %{value}'
+  ja: '%{value}を削除'
 metadata.undo:
   en: 'Undo'
   de: 'Rückgängig'

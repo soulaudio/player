@@ -10,6 +10,7 @@ pub mod detail_page;
 pub mod dialog;
 pub mod dropdown;
 pub mod eq_graph;
+pub mod form;
 pub mod genres;
 pub mod grid;
 pub mod home;

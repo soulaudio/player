@@ -200,6 +200,28 @@ impl UiField {
             UiField::Artist | UiField::AlbumArtist | UiField::Genre
         )
     }
+
+    /// Whether this field is numeric (year / track / disc), so a committed value
+    /// is validated as a number before it is stored.
+    pub(crate) fn is_numeric(self) -> bool {
+        matches!(self, UiField::Year | UiField::Track | UiField::Disc)
+    }
+}
+
+/// Whether `raw` is an acceptable value for a numeric `field`: empty (clears the
+/// override), or digits - a bare year (<= 4 digits) for Year, a number or `n/total`
+/// for Track / Disc. A non-numeric field always validates.
+pub(crate) fn is_valid_numeric(field: UiField, raw: &str) -> bool {
+    let v = raw.trim();
+    if v.is_empty() || !field.is_numeric() {
+        return true;
+    }
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    match field {
+        UiField::Year => v.len() <= 4 && digits(v),
+        // A plain number, or the `n/total` form (both parts digits).
+        _ => v.split('/').map(str::trim).all(digits),
+    }
 }
 
 /// The canonical multi-value separator for DISPLAY and re-join: a semicolon and a
@@ -993,6 +1015,28 @@ mod tests {
             mgr.manual_value(20, UiField::Artist),
             Some("Artist A; Artist B")
         );
+    }
+
+    #[test]
+    fn numeric_validation_accepts_numbers_and_rejects_junk() {
+        // Year: up to 4 digits, or empty (which clears the override).
+        assert!(is_valid_numeric(UiField::Year, "1999"));
+        assert!(is_valid_numeric(UiField::Year, ""));
+        assert!(!is_valid_numeric(UiField::Year, "199x"));
+        assert!(
+            !is_valid_numeric(UiField::Year, "19999"),
+            "a year is <= 4 digits"
+        );
+        // Track / Disc: a number or the n/total form.
+        assert!(is_valid_numeric(UiField::Track, "5"));
+        assert!(is_valid_numeric(UiField::Track, "3/12"));
+        assert!(!is_valid_numeric(UiField::Track, "A"));
+        assert!(
+            !is_valid_numeric(UiField::Disc, "1/"),
+            "a blank part is invalid"
+        );
+        // Non-numeric fields always validate.
+        assert!(is_valid_numeric(UiField::Title, "anything goes"));
     }
 
     #[test]

@@ -314,14 +314,30 @@ pub(crate) fn begin_meta_edit(s: &mut State, key: u64, field: UiField, current: 
 }
 
 /// (All tracks) commit the live inline edit to the manual-value map and stop
-/// editing. A no-op when nothing is being edited. Also called before an Apply so
-/// a value typed but not yet Enter-committed is still written.
+/// editing. A no-op when nothing is being edited. Also called before an Apply and
+/// when moving to another cell. An INVALID numeric value (a non-number year /
+/// track / disc) is DISCARDED rather than stored, so a stray keystroke never
+/// becomes a bad tag; the field reverts to its prior value.
 pub(crate) fn commit_meta_edit(s: &mut State) {
     if let Some((key, field)) = s.metadata_mgr.editing.take() {
         let value = s.metadata_edit_buf.text.clone();
-        s.metadata_mgr.set_manual(key, field, value);
-        s.metadata_mgr.push_history();
+        if crate::metadata_manager::is_valid_numeric(field, &value) {
+            s.metadata_mgr.set_manual(key, field, value);
+            s.metadata_mgr.push_history();
+        }
     }
+}
+
+/// (All tracks) Enter-commit of the live inline edit. Like [`commit_meta_edit`]
+/// but, if the numeric value is invalid, KEEPS the editor open (and shown
+/// invalid) so the user fixes it in place rather than losing their input.
+pub(crate) fn submit_meta_edit(s: &mut State) {
+    if let Some((_, field)) = s.metadata_mgr.editing
+        && !crate::metadata_manager::is_valid_numeric(field, &s.metadata_edit_buf.text)
+    {
+        return;
+    }
+    commit_meta_edit(s);
 }
 
 /// (All tracks) apply the bulk bar's value to `field` on every selected track,
@@ -1202,14 +1218,19 @@ pub(crate) fn genre_combo_overlay(s: &State, p: &Palette) -> Option<El> {
 fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackView) -> El {
     let cell_key = format!("meta-edit-{key}-{}", field_slug(field));
     if s.metadata_mgr.editing == Some((key, field)) {
+        // Numeric fields flag a non-number live (red), and Enter keeps the editor
+        // open on an invalid value rather than committing it.
+        let invalid = field.is_numeric()
+            && !crate::metadata_manager::is_valid_numeric(field, &s.metadata_edit_buf.text);
         let mut input = rune::text_input(&s.metadata_edit_buf, type_::ITEM)
             .key(format!("{cell_key}-input"))
             .single_line()
             .grow(1.0)
             .min_w(0.0)
             .color(p.fg)
+            .invalid(invalid)
             .on_edit(|s: &mut State| &mut s.metadata_edit_buf)
-            .on_submit(|s: &mut State, _tx| commit_meta_edit(s));
+            .on_submit(|s: &mut State, _tx| submit_meta_edit(s));
         if field.is_multi_value() {
             // Hint the separator convention when editing an empty multi-value cell.
             input = input.placeholder(t!("metadata.multiHint").to_string(), p.text_secondary);
@@ -2489,6 +2510,40 @@ mod tests {
             rt.state.metadata_mgr.manual_value(1, UiField::Title),
             None,
             "revert discards the manual edit"
+        );
+    }
+
+    /// A non-number typed into a numeric cell is DISCARDED on commit (never stored
+    /// as a bad tag); a valid number commits normally.
+    #[test]
+    fn invalid_numeric_edit_is_discarded_valid_commits() {
+        use crate::metadata_manager::UiField;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "T",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        // Junk into the Track cell is dropped.
+        begin_meta_edit(&mut s, 1, UiField::Track, "");
+        s.metadata_edit_buf = rune::TextEdit::new("abc");
+        commit_meta_edit(&mut s);
+        assert_eq!(
+            s.metadata_mgr.manual_value(1, UiField::Track),
+            None,
+            "a non-number is discarded"
+        );
+        // A real number commits.
+        begin_meta_edit(&mut s, 1, UiField::Track, "");
+        s.metadata_edit_buf = rune::TextEdit::new("7");
+        commit_meta_edit(&mut s);
+        assert_eq!(
+            s.metadata_mgr.manual_value(1, UiField::Track),
+            Some("7"),
+            "a number commits"
         );
     }
 

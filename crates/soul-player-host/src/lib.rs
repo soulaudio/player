@@ -21,6 +21,10 @@ pub mod analyzer;
 pub mod device_transport;
 pub mod eq;
 pub mod generated_cover;
+// The (dev-only) hardware device manager's USB transport: a pure-Rust `nusb`
+// hotplug watcher over a connected Soul Audio device, and (later) in-process
+// firmware flashing. No external toolchain is ever run from here (ADR 0020).
+pub mod hardware;
 mod media_remote; // Task 2 fills this in; declare it now so the crate layout is set.
 // Public (not just `mod`) so the crate's own integration tests
 // (`tests/remote_e2e.rs`, a separate crate) can drive the exact same

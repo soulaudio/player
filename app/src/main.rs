@@ -127,6 +127,7 @@ mod shortcuts;
 #[cfg(test)]
 mod test_fixtures;
 // The tray (Rune `Tray`) has Linux/Windows backends only; macOS uses `macos_menu`.
+mod devices;
 #[cfg(any(not(target_os = "macos"), test))]
 mod systray;
 mod theme;
@@ -1779,6 +1780,13 @@ struct State {
     /// Settings → Updates: the update flow's status and its two switches (see
     /// `updater`). Fed by the background schedule and the page's buttons.
     update: updater::UpdateUi,
+    /// The dev-only hardware device manager slice (see `devices`): the connected
+    /// Soul Audio device, if any, fed by a background USB hotplug watch. Stays
+    /// `Disconnected` unless `devices::enabled()`.
+    devices: devices::DevicesState,
+    /// Whether the device manager dialog is open (toggled by the dev-only Device
+    /// button next to the Settings gear). Dismissed by an outside press or Escape.
+    devices_open: bool,
     /// Set at startup (`logging::begin_session`) when the previous session ended
     /// without a clean exit, surfaces the dismissible "report this crash" banner.
     crashed_last_session: bool,
@@ -2227,6 +2235,8 @@ impl State {
             // A sane desktop default until the first layout measures the real pane.
             content_pane_w_px: std::cell::Cell::new(900.0),
             update: updater::UpdateUi::load(),
+            devices: devices::DevicesState::default(),
+            devices_open: false,
             // Set from `logging::begin_session()` in `main`; `false` in tests.
             crashed_last_session: false,
             move_offer: None,
@@ -6276,6 +6286,13 @@ pub(crate) fn close_remote_health_popover(s: &mut State) {
     s.remote_health_open = false;
 }
 
+/// Open or close the dev-only hardware device manager dialog (the Device button
+/// next to the Settings gear). The dialog itself dismisses via its Close button,
+/// an outside press, or Escape.
+pub(crate) fn toggle_device_manager(s: &mut State) {
+    s.devices_open = !s.devices_open;
+}
+
 // ---- Add-to-playlist overlay (a track row's context menu) ----
 
 /// Open the "Add to playlist" overlay for `track_id`: reset the inline
@@ -6534,6 +6551,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     overlays.extend(views::lyrics::sync_overlay(s, &p));
     overlays.extend(views::signal_path::overlay(s, &p));
     overlays.extend(views::titlebar::overlay(s, &p));
+    // The dev-only hardware device manager dialog (returns None unless open and
+    // the feature is enabled; see `crate::devices`).
+    overlays.extend(views::devices::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
@@ -8230,6 +8250,9 @@ fn main() -> anyhow::Result<()> {
     // installing is the user's call (Settings → Updates), so a playing track is
     // never yanked away.
     updater::start(app.handle());
+    // The dev-only hardware device manager's USB hotplug watch (debug builds, or
+    // SOUL_PLAYER_DEVICE_MANAGER set): feeds connect/disconnect into State.devices.
+    devices::start(app.handle());
     // Persist completed loudness analyses OFF the pump thread. The subscriber below runs on the
     // backend's pump thread (under the fan-out lock), and `record_loudness*` does a blocking file
     // append + flush. In `Full` analysis mode that lands DURING playback, so a slow or stalling disk

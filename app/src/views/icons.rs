@@ -99,6 +99,13 @@ pub static MUSIC: Icon = stroke_icon!(
     r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
 );
 
+/// Lucide "smartphone": a handheld device, for the dev-only hardware device
+/// manager button next to the Settings gear. Source: lucide.dev/icons/smartphone.
+pub static DEVICE: Icon = stroke_icon!(
+    "smartphone",
+    r#"<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>"#
+);
+
 /// lucide `clock` : the detail hero's "{n} tracks, {duration}" meta marker.
 pub static CLOCK: Icon = stroke_icon!(
     "clock",

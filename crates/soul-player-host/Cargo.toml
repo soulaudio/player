@@ -127,6 +127,17 @@ base64 = "0.23"
 getrandom = "0.2"
 # Opens the system browser on the native-app login redirect (RFC 8252).
 open = "5"
+# Pure-Rust USB access for the dev-only hardware device manager: enumerate and
+# hotplug-watch a connected Soul Audio device and, in a later phase, flash its
+# firmware in-process. nusb is the pure-Rust alternative to libusb/rusb, so the
+# whole flasher compiles into the app and the end user installs no external
+# toolchain (probe-rs / dfu-util / STM32CubeProgrammer). That is an architectural
+# invariant, see ADR 0020 and crates/soul-player-host/tests/architecture.rs.
+nusb = "0.2"
+# Drive nusb's async hotplug Stream from a plain std thread (block_on + next)
+# without a full async runtime. Pure Rust; keeps the no-external-toolchain
+# invariant intact.
+futures-lite = "2"
 
 # On Windows, also pull in the WASAPI exclusive / bit-perfect output backend.
 # Cargo unions features across this and the base dependency, so the host builds

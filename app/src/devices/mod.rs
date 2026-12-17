@@ -22,6 +22,20 @@ use crate::State;
 mod registry;
 
 pub(crate) use registry::DeviceKind;
+pub(crate) use soul_player_host::firmware_update::FirmwareUpdate;
+
+/// The firmware-update check's state for the dialog: idle until it opens, then
+/// checking, then the result. Lives on `State.firmware_update`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum FirmwareCheck {
+    /// Not yet checked (or reset because nothing is connected).
+    #[default]
+    Idle,
+    /// A check is running in the background.
+    Checking,
+    /// The check finished with this result.
+    Done(FirmwareUpdate),
+}
 
 /// Where the device manager stands: nothing recognised is connected, or a
 /// recognised device is present.
@@ -106,6 +120,43 @@ pub(crate) fn start(ah: AppHandle<State>) {
     if let Err(e) = spawned {
         tracing::warn!("device watch thread failed to start: {e}");
     }
+}
+
+/// The connected device's reported version as a plain string for the update check
+/// (the full semver when the device answered, else the coarse `bcdDevice`).
+fn device_version(dev: &ConnectedDevice) -> String {
+    match &dev.report.info {
+        Some(i) => format!("{}.{}.{}", i.fw_major, i.fw_minor, i.fw_patch),
+        None => format!(
+            "{}.{}",
+            dev.info.bcd_device >> 8,
+            dev.info.bcd_device & 0xff
+        ),
+    }
+}
+
+/// Start a firmware-update check for the connected device, off-thread, folding the
+/// result into `State.firmware_update` via the `AppHandle` (mirrors `updater`). A
+/// no-op when nothing is connected or a check is already running.
+pub(crate) fn check_update(s: &mut State) {
+    if matches!(s.firmware_update, FirmwareCheck::Checking) {
+        return;
+    }
+    let Some(dev) = s.devices.connected() else {
+        s.firmware_update = FirmwareCheck::Idle;
+        return;
+    };
+    let version = device_version(dev);
+    let Some(ah) = s.app_handle.clone() else {
+        return;
+    };
+    s.firmware_update = FirmwareCheck::Checking;
+    std::thread::spawn(move || {
+        let result = soul_player_host::firmware_update::check_latest(&version);
+        ah.update(move |s: &mut State, _tx: &mut Tx| {
+            s.firmware_update = FirmwareCheck::Done(result);
+        });
+    });
 }
 
 #[cfg(test)]

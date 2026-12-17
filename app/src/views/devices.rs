@@ -1,17 +1,17 @@
 //! The dev-only hardware device manager dialog (opened by the Device button next
-//! to the Settings gear). A scrim dialog with a top-right close (X), a
-//! connection status badge, and, when connected, the device's identity, firmware
-//! version, storage (with a fullness bar), and diagnostics read live over the
-//! vendor protocol. Dismissed by the X, an outside press, or Escape.
+//! to the Settings gear). A scrim dialog with a top-right close (X), a connection
+//! status badge, and, when connected, sections for Firmware (version + update
+//! status), Storage (disk icon, total/used, fullness bar), and Health (status +
+//! diagnostics flags), read live over the vendor protocol.
 //!
-//! The view reads only `State.devices` / `State.devices_open`; the USB transport
-//! and state live in `crate::devices`.
+//! The view reads only `State.devices` / `State.devices_open` /
+//! `State.firmware_update`; the USB transport and checks live in `crate::devices`.
 #![forbid(unsafe_code)]
 
-use rune::{Align, Cursor, El, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, col, el, icon, row, text};
 
 use crate::State;
-use crate::devices::ConnectedDevice;
+use crate::devices::{ConnectedDevice, FirmwareCheck, FirmwareUpdate};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::{dialog, icons};
@@ -22,7 +22,6 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         return None;
     }
     let connected = s.devices.connected();
-    // The product name is a brand string from the registry, not a localized key.
     let title = match connected {
         Some(c) => c.kind.name.to_owned(),
         None => t!("device.title").to_string(),
@@ -40,7 +39,7 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         )
         .child(close_x(p));
     let body = match connected {
-        Some(c) => connected_body(c, p),
+        Some(c) => connected_body(c, &s.firmware_update, p),
         None => disconnected_body(p),
     };
     let panel = dialog::card("device", dialog::W_MD, p)
@@ -58,11 +57,7 @@ fn status_badge(connected: bool, p: &Palette) -> El {
     } else {
         (p.text_secondary, t!("device.disconnected").to_string())
     };
-    row()
-        .center_y()
-        .gap(space::XS)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
-        .child(text(label).font(type_::CAPTION).color(p.text_secondary))
+    badge(dot, label, p)
 }
 
 /// The top-right close button.
@@ -98,40 +93,146 @@ fn disconnected_body(p: &Palette) -> El {
         )
 }
 
-/// The connected state: identity, firmware version, storage, and diagnostics
-/// read live from the device (falling back to the USB descriptor when the device
-/// did not answer the vendor protocol).
-fn connected_body(c: &ConnectedDevice, p: &Palette) -> El {
-    let mut ident = col().gap(space::SM);
+/// The connected state: identity, then Firmware / Storage / Health sections.
+fn connected_body(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El {
+    col()
+        .gap(space::MD)
+        .child(identity_section(c, p))
+        .child(firmware_section(c, fw, p))
+        .child(storage_section(c, p))
+        .child(health_section(c, p))
+}
+
+/// Manufacturer and serial, as plain identity rows (no section header).
+fn identity_section(c: &ConnectedDevice, p: &Palette) -> El {
+    let mut rows = col().gap(space::SM);
     if let Some(manufacturer) = &c.info.manufacturer {
-        ident = ident.child(info_row(
+        rows = rows.child(info_row(
             t!("device.manufacturer").to_string(),
             manufacturer.clone(),
             p,
         ));
     }
     if let Some(serial) = &c.info.serial {
-        ident = ident.child(info_row(t!("device.serial").to_string(), serial.clone(), p));
+        rows = rows.child(info_row(t!("device.serial").to_string(), serial.clone(), p));
     }
-    ident = ident.child(info_row(
-        t!("device.firmware").to_string(),
-        firmware_version(c),
-        p,
-    ));
+    rows
+}
 
-    let mut body = col()
-        .gap(space::MD)
-        .child(ident)
-        .child(storage_section(c, p));
+/// Firmware section: a CPU-icon header, the version, and the update status.
+fn firmware_section(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El {
+    col()
+        .gap(space::SM)
+        .child(section_header(&icons::CPU, "Firmware", p))
+        .child(info_row(
+            t!("device.firmware").to_string(),
+            firmware_version(c),
+            p,
+        ))
+        .child(firmware_update_status(fw, p))
+}
+
+/// Storage section: a disk-icon header, then total / used with a fullness bar, or
+/// "No SD card" / "unknown".
+fn storage_section(c: &ConnectedDevice, p: &Palette) -> El {
+    let section = col()
+        .gap(space::SM)
+        .child(section_header(&icons::DISK, "Storage", p));
+    match &c.report.storage {
+        None => section.child(info_row("SD card".to_string(), "unknown".to_string(), p)),
+        Some(s) if !s.present => {
+            section.child(info_row("SD card".to_string(), "No SD card".to_string(), p))
+        }
+        Some(s) => {
+            let section = section.child(info_row(
+                "Total".to_string(),
+                format_bytes(s.total_bytes),
+                p,
+            ));
+            match s.used() {
+                Some(used) if s.total_bytes > 0 => {
+                    let frac = (used as f64 / s.total_bytes as f64).clamp(0.0, 1.0) as f32;
+                    let pct = (frac * 100.0).round() as u32;
+                    section
+                        .child(info_row(
+                            "Used".to_string(),
+                            format!("{} ({pct}%)", format_bytes(used)),
+                            p,
+                        ))
+                        .child(fullness_bar(frac, p))
+                }
+                _ => section.child(info_row("Used".to_string(), "unknown".to_string(), p)),
+            }
+        }
+    }
+}
+
+/// Health section: an activity-icon header, an overall status badge, and the
+/// diagnostics flags (when the device reported any).
+fn health_section(c: &ConnectedDevice, p: &Palette) -> El {
+    let mut section = col()
+        .gap(space::SM)
+        .child(section_header(&icons::ACTIVITY, "Health", p))
+        .child(health_badge(c, p));
     if let Some(line) = diagnostics_line(c) {
-        body = body.child(
+        section = section.child(
             text(line)
                 .font(type_::CAPTION)
                 .color(p.text_secondary)
                 .wrap(),
         );
     }
-    body
+    section
+}
+
+/// A section header: a small glyph plus a muted section title.
+fn section_header(glyph: &'static Icon, title: &str, p: &Palette) -> El {
+    row()
+        .center_y()
+        .gap(space::XS)
+        .child(icon(glyph, 14.0).color(p.text_secondary))
+        .child(
+            text(title.to_string())
+                .font(type_::SECTION)
+                .color(p.text_secondary),
+        )
+}
+
+/// A colored-dot + label badge (connection status, firmware update, health).
+fn badge(dot: rune::Color, label: String, p: &Palette) -> El {
+    row()
+        .center_y()
+        .gap(space::XS)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+        .child(text(label).font(type_::CAPTION).color(p.text_secondary))
+}
+
+/// The firmware-update status badge from the background check.
+fn firmware_update_status(fw: &FirmwareCheck, p: &Palette) -> El {
+    let (dot, label) = match fw {
+        FirmwareCheck::Idle => (p.text_secondary, "update status unknown".to_string()),
+        FirmwareCheck::Checking => (p.text_secondary, "checking for updates".to_string()),
+        FirmwareCheck::Done(FirmwareUpdate::UpToDate) => (p.online, "up to date".to_string()),
+        FirmwareCheck::Done(FirmwareUpdate::Available { version, .. }) => {
+            (p.primary, format!("update available: {version}"))
+        }
+        FirmwareCheck::Done(FirmwareUpdate::Unknown) => {
+            (p.text_secondary, "latest version unknown".to_string())
+        }
+    };
+    badge(dot, label, p)
+}
+
+/// The overall health status badge, derived from the device's diagnostics flags.
+fn health_badge(c: &ConnectedDevice, p: &Palette) -> El {
+    let (dot, label) = match &c.report.status {
+        Some(s) if s.filesystem_error => (p.danger, "Filesystem error"),
+        Some(s) if s.sd_present && s.sd_mounted => (p.online, "Healthy"),
+        Some(s) if !s.sd_present => (p.warning, "No storage"),
+        Some(_) => (p.text_secondary, "OK"),
+        None => (p.text_secondary, "unknown"),
+    };
+    badge(dot, label.to_string(), p)
 }
 
 /// One labelled identity row: a muted caption on the left, the value right-aligned.
@@ -166,42 +267,6 @@ fn firmware_version(c: &ConnectedDevice) -> String {
         s
     } else {
         format!("{}.{}", c.info.bcd_device >> 8, c.info.bcd_device & 0xff)
-    }
-}
-
-/// The Storage section: total, used (with a percentage and a fullness bar when
-/// the device reports free space), or "No SD card" / "unknown". Plain labels:
-/// this is a dev-only diagnostics surface, not a shipped view.
-fn storage_section(c: &ConnectedDevice, p: &Palette) -> El {
-    let section = col()
-        .gap(space::SM)
-        .child(text("Storage").font(type_::SECTION).color(p.text_secondary));
-    match &c.report.storage {
-        None => section.child(info_row("SD card".to_string(), "unknown".to_string(), p)),
-        Some(s) if !s.present => {
-            section.child(info_row("SD card".to_string(), "No SD card".to_string(), p))
-        }
-        Some(s) => {
-            let section = section.child(info_row(
-                "Total".to_string(),
-                format_bytes(s.total_bytes),
-                p,
-            ));
-            match s.used() {
-                Some(used) if s.total_bytes > 0 => {
-                    let frac = (used as f64 / s.total_bytes as f64).clamp(0.0, 1.0) as f32;
-                    let pct = (frac * 100.0).round() as u32;
-                    section
-                        .child(info_row(
-                            "Used".to_string(),
-                            format!("{} ({pct}%)", format_bytes(used)),
-                            p,
-                        ))
-                        .child(fullness_bar(frac, p))
-                }
-                _ => section.child(info_row("Used".to_string(), "unknown".to_string(), p)),
-            }
-        }
     }
 }
 

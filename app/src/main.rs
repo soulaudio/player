@@ -1787,6 +1787,9 @@ struct State {
     /// Whether the device manager dialog is open (toggled by the dev-only Device
     /// button next to the Settings gear). Dismissed by an outside press or Escape.
     devices_open: bool,
+    /// The firmware-update check for the connected device, run when the dialog
+    /// opens (see `devices::check_update`).
+    firmware_update: devices::FirmwareCheck,
     /// Set at startup (`logging::begin_session`) when the previous session ended
     /// without a clean exit, surfaces the dismissible "report this crash" banner.
     crashed_last_session: bool,
@@ -2237,6 +2240,7 @@ impl State {
             update: updater::UpdateUi::load(),
             devices: devices::DevicesState::default(),
             devices_open: false,
+            firmware_update: devices::FirmwareCheck::default(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.
             crashed_last_session: false,
             move_offer: None,
@@ -6291,6 +6295,9 @@ pub(crate) fn close_remote_health_popover(s: &mut State) {
 /// an outside press, or Escape.
 pub(crate) fn toggle_device_manager(s: &mut State) {
     s.devices_open = !s.devices_open;
+    if s.devices_open {
+        devices::check_update(s);
+    }
 }
 
 // ---- Add-to-playlist overlay (a track row's context menu) ----

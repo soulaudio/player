@@ -20,6 +20,9 @@ const _: () = assert!(
 pub mod analyzer;
 pub mod device_transport;
 pub mod eq;
+// Firmware update check (#105): compare the connected device's version against
+// the latest Soul Audio Listener GitHub release. Check only; flashing is later.
+pub mod firmware_update;
 pub mod generated_cover;
 // The (dev-only) hardware device manager's USB transport: a pure-Rust `nusb`
 // hotplug watcher over a connected Soul Audio device, and (later) in-process

@@ -110,6 +110,20 @@ pub static DEVICE: Icon = stroke_icon!(
 /// Source: lucide.dev/icons/x.
 pub static CLOSE: Icon = stroke_icon!("x", r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
 
+/// Lucide "hard-drive": a disk, for the device manager's Storage section.
+/// Source: lucide.dev/icons/hard-drive.
+pub static DISK: Icon = stroke_icon!(
+    "hard-drive",
+    r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>"#
+);
+
+/// Lucide "cpu": a processor, for the device manager's Firmware section.
+/// Source: lucide.dev/icons/cpu.
+pub static CPU: Icon = stroke_icon!(
+    "cpu",
+    r#"<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>"#
+);
+
 /// lucide `clock` : the detail hero's "{n} tracks, {duration}" meta marker.
 pub static CLOCK: Icon = stroke_icon!(
     "clock",

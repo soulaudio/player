@@ -19,6 +19,10 @@ const _: () = assert!(
 
 pub mod analyzer;
 pub mod device_transport;
+// e-ink cover transform (#105): downscale + greyscale-quantize decoded album art
+// for the device's e-ink panel. Pure pixel math, host-tested; the import pipeline
+// wires decode/encode around it.
+pub mod eink_cover;
 pub mod eq;
 // Firmware update check (#105): compare the connected device's version against
 // the latest Soul Audio Listener GitHub release. Check only; flashing is later.

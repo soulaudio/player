@@ -1124,17 +1124,37 @@ fn all_tracks_group_header(
         )
 }
 
+/// The stable key for a file row. Normally `meta-file-{audio_key}` (so finders/tests
+/// address a row by its content key), but a track with NO content key (audio_key == 0,
+/// an unscannable file or a remote index without keys) falls back to the row INDEX so
+/// several key-0 rows do not collide on `meta-file-0` - Rune dedups a duplicate key,
+/// dropping all but the first, which would hide the very rows the Manager exists to fix.
+fn file_row_key(idx: usize, audio_key: u64) -> String {
+    if audio_key == 0 {
+        format!("meta-file-i{idx}")
+    } else {
+        format!("meta-file-{audio_key}")
+    }
+}
+
 /// (All tracks) one library track's row: a stable identity label (its current
 /// title) then a free-form-editable cell per primary field, with a per-row
 /// expander opening the full-field detail editor. Mirrors [`file_row`]'s columns
 /// so both tabs line up under the same grid header.
-fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, compact: bool) -> El {
+fn all_tracks_row(
+    p: &Palette,
+    s: &State,
+    idx: usize,
+    audio_key: u64,
+    track: &TrackView,
+    compact: bool,
+) -> El {
     let expanded = s.metadata_mgr.is_expanded(audio_key);
     let selected = s.metadata_mgr.is_selected(audio_key);
     let identity = track.title.clone().unwrap_or_default();
     if compact {
         let mut stack = col()
-            .key(format!("meta-file-{audio_key}"))
+            .key(file_row_key(idx, audio_key))
             .min_w(0.0)
             .gap(space::SM)
             .py(space::SM)
@@ -1179,7 +1199,7 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
         .child(el().w(CONF_W))
         .child(expander(p, audio_key, true, expanded));
     let mut rowcol = col()
-        .key(format!("meta-file-{audio_key}"))
+        .key(file_row_key(idx, audio_key))
         .gap(space::XS)
         .min_w(0.0)
         .py(space::SM)
@@ -1587,7 +1607,7 @@ fn body(s: &State, p: &Palette, rows: Rc<[MetaRow]>, compact: bool, body_h: f32)
             // file's `meta-file-{audio_key}` are addressable by finders/tests.
             move |_s: &State, i: usize| match &key_rows[i] {
                 MetaRow::Group { .. } => Cow::Owned(format!("meta-group-{i}")),
-                MetaRow::File { audio_key, .. } => Cow::Owned(format!("meta-file-{audio_key}")),
+                MetaRow::File { idx, audio_key } => Cow::Owned(file_row_key(*idx, *audio_key)),
             },
             move |s: &State, i: usize| match &build[i] {
                 MetaRow::Group { label, indices } => match s.metadata_mgr.mode {
@@ -1605,12 +1625,12 @@ fn body(s: &State, p: &Palette, rows: Rc<[MetaRow]>, compact: bool, body_h: f32)
                     crate::metadata_manager::MetadataMode::Review => {
                         match s.metadata_mgr.candidates.get(*idx) {
                             Some(c) => file_row(&pal, s, *idx, *audio_key, c, compact),
-                            None => el().key(format!("meta-file-{audio_key}")),
+                            None => el().key(file_row_key(*idx, *audio_key)),
                         }
                     }
                     crate::metadata_manager::MetadataMode::AllTracks => match s.library.get(*idx) {
-                        Some(t) => all_tracks_row(&pal, s, *audio_key, t, compact),
-                        None => el().key(format!("meta-file-{audio_key}")),
+                        Some(t) => all_tracks_row(&pal, s, *idx, *audio_key, t, compact),
+                        None => el().key(file_row_key(*idx, *audio_key)),
                     },
                 },
             },
@@ -1715,7 +1735,7 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
             fields_col = fields_col.child(labelled_field_row(p, ci, audio_key, g.field, c));
         }
         return col()
-            .key(format!("meta-file-{audio_key}"))
+            .key(file_row_key(ci, audio_key))
             .min_w(0.0)
             .gap(space::SM)
             .py(space::SM)
@@ -1777,7 +1797,7 @@ fn file_row(p: &Palette, s: &State, ci: usize, audio_key: u64, c: &Candidate, co
         .child(chevron);
 
     let mut rowcol = col()
-        .key(format!("meta-file-{audio_key}"))
+        .key(file_row_key(ci, audio_key))
         .gap(space::XS)
         .min_w(0.0)
         .py(space::SM)
@@ -1974,7 +1994,14 @@ fn expander(p: &Palette, audio_key: u64, has_extra: bool, expanded: bool) -> El 
 /// The modal footer: the result of the last Apply (if any), the write-destination
 /// picker + its hint, and the Apply button.
 fn footer(s: &State, p: &Palette) -> El {
-    let dest = s.metadata_mgr.dest;
+    // A remote-only library can't embed (no local files): force the overlay as the
+    // effective destination and disable the embed options below.
+    let remote_only = crate::metadata_remote_only(s);
+    let dest = if remote_only {
+        MetaDest::Overlay
+    } else {
+        s.metadata_mgr.dest
+    };
     let applying = s.metadata_mgr.applying;
     let pending = s.metadata_mgr.pending_count();
     let apply_enabled = pending > 0 && !applying;
@@ -2021,7 +2048,7 @@ fn footer(s: &State, p: &Palette) -> El {
         ));
     }
     actions = actions
-        .child(dest_control(p, dest))
+        .child(dest_control(p, dest, remote_only))
         .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0));
     // While a batch is in flight, offer to stop it (useful for a long embed write;
     // the overlay is one atomic write and finishes before this could be pressed).
@@ -2145,7 +2172,9 @@ fn backup_toggle(s: &State, p: &Palette) -> El {
 
 /// The write-destination picker: a themed segmented control over the three
 /// [`MetaDest`] choices, bound to `s.metadata_mgr.dest`.
-fn dest_control(p: &Palette, dest: MetaDest) -> El {
+fn dest_control(p: &Palette, dest: MetaDest, remote_only: bool) -> El {
+    // Embed and Both write to local files, so they are disabled for a remote-only
+    // library (there is nothing local to stamp).
     row()
         .key("metadata-dest")
         .center_y()
@@ -2158,6 +2187,7 @@ fn dest_control(p: &Palette, dest: MetaDest) -> El {
             t!("metadata.dest.overlay").to_string(),
             MetaDest::Overlay,
             dest,
+            false,
             p,
         ))
         .child(dest_option(
@@ -2165,6 +2195,7 @@ fn dest_control(p: &Palette, dest: MetaDest) -> El {
             t!("metadata.dest.embed").to_string(),
             MetaDest::Embed,
             dest,
+            remote_only,
             p,
         ))
         .child(dest_option(
@@ -2172,12 +2203,36 @@ fn dest_control(p: &Palette, dest: MetaDest) -> El {
             t!("metadata.dest.both").to_string(),
             MetaDest::Both,
             dest,
+            remote_only,
             p,
         ))
 }
 
 /// One segment of the destination picker.
-fn dest_option(key: &str, label: String, this: MetaDest, current: MetaDest, p: &Palette) -> El {
+fn dest_option(
+    key: &str,
+    label: String,
+    this: MetaDest,
+    current: MetaDest,
+    disabled: bool,
+    p: &Palette,
+) -> El {
+    // Disabled (remote-only, no local files to embed): dim, inert, no focus/cursor, and
+    // explain why on hover rather than silently doing nothing.
+    if disabled {
+        return el()
+            .key(key.to_string())
+            .px(space::MD)
+            .py(space::XS)
+            .radius(radius::XS)
+            .center()
+            .help(t!("metadata.dest.remoteDisabled").to_string())
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(p.text_secondary.alpha(fx::DISABLED)),
+            );
+    }
     let base = el()
         .key(key.to_string())
         .role("button")
@@ -3390,6 +3445,25 @@ mod tests {
 
     /// Two DIFFERENT albums that happen to share a name ("Greatest Hits" is the classic
     /// case) are distinct album_keys and distinct Albums cards; applying a field to one
+    /// A keyed row keeps its content-key name (finders/tests address `meta-file-{key}`),
+    /// but two rows with NO content key (audio_key == 0) get DISTINCT keys by index so
+    /// they don't collide on `meta-file-0` (Rune would dedup, hiding a row).
+    #[test]
+    fn file_row_key_disambiguates_keyless_rows() {
+        assert_eq!(file_row_key(3, 42), "meta-file-42");
+        assert_eq!(
+            file_row_key(9, 42),
+            "meta-file-42",
+            "key is stable across indices"
+        );
+        assert_ne!(
+            file_row_key(0, 0),
+            file_row_key(1, 0),
+            "two keyless rows must not collide"
+        );
+        assert_eq!(file_row_key(0, 0), "meta-file-i0");
+    }
+
     /// must NOT bleed into the other, even though the name string matches.
     #[test]
     fn apply_field_to_album_keys_on_album_key_not_the_shared_name() {

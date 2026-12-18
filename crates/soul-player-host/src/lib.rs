@@ -3913,8 +3913,14 @@ impl PlayerHandle {
             MetaDest::Overlay => self.apply_overlay_edits(edits),
             MetaDest::Embed => self.apply_embed_edits(edits, keep_backup, cancel),
             MetaDest::Both => {
-                self.apply_overlay_edits(edits)?;
-                self.apply_embed_edits(edits, keep_backup, cancel)
+                let overlay = self.apply_overlay_edits(edits)?;
+                let mut report = self.apply_embed_edits(edits, keep_backup, cancel)?;
+                // The overlay (reversible) applied every edit even when the embed half
+                // fails for some files (a remote track, a locked file): report the
+                // overlay's count so "N updated" reflects what the view now shows, and
+                // keep the embed failures so the files can be retried.
+                report.applied = overlay.applied;
+                Ok(report)
             }
         }
     }

@@ -474,6 +474,33 @@ fn navigating_to_a_split_genre_opens_its_own_page() {
     );
 }
 
+/// metadata_remote_only drives the embed-destination gating: true only when EVERY
+/// track is remote (no local file to embed into), false for empty / local / mixed.
+#[test]
+fn metadata_remote_only_detects_a_remote_only_library() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(
+        !metadata_remote_only(&s),
+        "an empty library is not remote-only"
+    );
+
+    let local = album_track(1, "Local");
+    let mut remote = album_track(2, "Remote");
+    remote.remote_source = Some("https://srv".into());
+
+    s.library = vec![local, remote.clone()];
+    assert!(
+        !metadata_remote_only(&s),
+        "a mixed library has a local file to embed"
+    );
+
+    s.library = vec![remote];
+    assert!(
+        metadata_remote_only(&s),
+        "an all-remote library is remote-only"
+    );
+}
+
 /// e2e: the split fallback also holds for the Main (album-artists) credit view - a
 /// combined album_artist "Band X; Band Y" with no album-artist credit list renders a
 /// SEPARATE card per album-artist, same as the track-artist split.

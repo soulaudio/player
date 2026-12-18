@@ -1800,6 +1800,10 @@ struct State {
     tray_last_id: Option<u32>,
     #[cfg(not(target_os = "macos"))]
     tray_last_playing: bool,
+    /// The title last pushed to the tray, so a Fix-Tags edit to the CURRENTLY playing
+    /// track (same id) refreshes the tray menu/tooltip instead of leaving a stale title.
+    #[cfg(not(target_os = "macos"))]
+    tray_last_title: Option<String>,
     /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
     /// artists, generated, custom images AND the album-scans gallery resolve through it.
     /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
@@ -2308,6 +2312,8 @@ impl State {
             tray_last_id: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_playing: false,
+            #[cfg(not(target_os = "macos"))]
+            tray_last_title: None,
             media: media::MediaCache::new(),
             scans_viewer: None,
             scans_pan_start: [0.0, 0.0],
@@ -7531,6 +7537,7 @@ fn refresh_tray_menu(s: &mut State) {
         .now_playing_id
         .and_then(|id| s.track(id))
         .and_then(|t| t.title.clone());
+    s.tray_last_title = title.clone();
     if let Ok(guard) = TRAY.lock()
         && let Some(tray) = guard.as_ref()
     {
@@ -7545,8 +7552,19 @@ fn feed_media_session(s: &mut State) {
     // (track, playing) change so the native menu is not rebuilt every tick. Done before the
     // media-session gate below so it tracks playback even if the OS session never came up.
     #[cfg(not(target_os = "macos"))]
-    if s.now_playing_id != s.tray_last_id || s.playing != s.tray_last_playing {
-        refresh_tray_menu(s);
+    {
+        // Refresh on a track change, a play/pause flip, OR a retag of the SAME playing
+        // track (its title changed) so a Fix-Tags edit updates the tray immediately.
+        let cur_title = s
+            .now_playing_id
+            .and_then(|id| s.track(id))
+            .and_then(|t| t.title.clone());
+        if s.now_playing_id != s.tray_last_id
+            || s.playing != s.tray_last_playing
+            || cur_title != s.tray_last_title
+        {
+            refresh_tray_menu(s);
+        }
     }
 
     let Some(tx) = s.media_tx.clone() else {

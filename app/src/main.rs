@@ -6228,6 +6228,18 @@ fn spawn_metadata_apply(s: &mut State) {
     }
     let dest = s.metadata_mgr.dest;
     let keep_backup = s.metadata_embed_backup;
+    // The (track, field) pairs THIS batch writes, snapshotted before the edits move to
+    // the worker: finish_apply removes exactly these on success, so an edit the user
+    // makes while the apply runs (not in this set) is never wiped.
+    let applied_pairs: Vec<(u64, metadata_manager::UiField)> = edits
+        .iter()
+        .flat_map(|e| {
+            let key = e.audio_key;
+            e.fields
+                .iter()
+                .map(move |(mf, _)| (key, metadata_manager::UiField::from_meta_field(*mf)))
+        })
+        .collect();
     s.metadata_mgr.applying = true;
     // Clear any stale toast from a previous apply so only this run's result shows.
     s.metadata_mgr.apply_notice = None;
@@ -6240,10 +6252,15 @@ fn spawn_metadata_apply(s: &mut State) {
         Some(handle) => {
             let host = s.host.clone();
             std::thread::spawn(move || {
-                let result =
-                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
+                // Guard the worker: finish_apply is the ONLY place that clears
+                // `applying`, so a panic here (e.g. a poisoned lock) would otherwise
+                // strand the Manager busy forever. Fold a synthetic error instead.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel)
+                }))
+                .unwrap_or_else(|_| Err(std::io::Error::other("the metadata write panicked")));
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    finish_apply(s, result);
+                    finish_apply(s, result, &applied_pairs);
                 });
             });
         }
@@ -6251,7 +6268,7 @@ fn spawn_metadata_apply(s: &mut State) {
             let result =
                 s.host
                     .apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
-            finish_apply(s, result);
+            finish_apply(s, result, &applied_pairs);
         }
     }
 }
@@ -6262,7 +6279,11 @@ fn spawn_metadata_apply(s: &mut State) {
 /// out of it (an overlay edit shows up on the very next `views_by`; an embed
 /// rescan has already refreshed the projection host-side). On a hard failure
 /// there is no report, so the panel clears and only the error toast remains.
-pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) {
+pub(crate) fn finish_apply(
+    s: &mut State,
+    result: std::io::Result<WriteReport>,
+    applied_pairs: &[(u64, metadata_manager::UiField)],
+) {
     s.metadata_mgr.applying = false;
     s.metadata_mgr.apply_notice = Some(match &result {
         Ok(report) => metadata_manager::ApplyNotice::Applied {
@@ -6279,12 +6300,11 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
     s.metadata_mgr.last_report = result.ok();
     if wrote {
         s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
-        // Drop the pending manual edits ONLY when the whole batch landed: the embed
-        // backend returns Ok even when some tracks are in `report.failed`, and a
-        // mid-batch Cancel leaves the rest unwritten (and absent from `failed`). The
-        // report exposes failed keys but not applied keys, so we cannot drop only the
-        // written ones - keep every edit on any failure/cancel so the unwritten tracks'
-        // edits survive for a retry (re-applying a written track is idempotent). The
+        // Drop the written edits ONLY when the whole batch landed: the embed backend
+        // returns Ok even when some tracks are in `report.failed`, and a mid-batch
+        // Cancel leaves the rest unwritten (and absent from `failed`). The report
+        // exposes failed keys but not applied keys, so on any failure/cancel we keep
+        // every edit for a retry (re-applying a written track is idempotent). The
         // overlay dest never fails or cancels, so a pure-overlay apply always clears.
         let cancelled = s.metadata_cancel.load(std::sync::atomic::Ordering::Relaxed);
         let fully_applied = s
@@ -6293,7 +6313,9 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
             .as_ref()
             .is_none_or(|r| r.failed.is_empty());
         if fully_applied && !cancelled {
-            s.metadata_mgr.clear_manual();
+            // Remove ONLY the pairs this batch wrote, keeping any edit the user made
+            // after the apply started (never in the batch, so never written).
+            s.metadata_mgr.clear_applied(applied_pairs);
         }
     }
     // Refetch the library so applied overrides show and rebuild the review

@@ -3957,6 +3957,25 @@ impl PlayerHandle {
         keep_backup: bool,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> std::io::Result<WriteReport> {
+        // The edits arrive with EMPTY paths: the overlay keys purely on audio_key, so
+        // the app leaves `path` unset and the host resolves the real file here. Without
+        // this, every embed write failed `guard_target("")` and nothing was ever
+        // written. Resolve each edit's path from the catalog's audio_key->path map; a
+        // key with no local path (e.g. a remote track) keeps an empty path and is
+        // reported as failed by the writer rather than silently skipped.
+        let by_key: std::collections::HashMap<u64, PathBuf> = self
+            .library_audio_keys()
+            .into_iter()
+            .map(|(p, k)| (k, p))
+            .collect();
+        let resolved: Vec<TrackEdit> = edits
+            .iter()
+            .map(|e| TrackEdit {
+                audio_key: e.audio_key,
+                path: by_key.get(&e.audio_key).cloned().unwrap_or_default(),
+                fields: e.fields.clone(),
+            })
+            .collect();
         // A destructive write to the user's files optionally keeps a `.bak` of each
         // original (the write is otherwise irreversible, unlike the overlay); the
         // caller chooses via the apply flow's keep-backup toggle. `cancel` stops the
@@ -3964,11 +3983,11 @@ impl PlayerHandle {
         let report = EmbedWriter {
             make_backup: keep_backup,
         }
-        .apply_cancellable(edits, cancel)?;
+        .apply_cancellable(&resolved, cancel)?;
         // Re-read the touched roots so the projection picks up the fresh on-disk
         // tags; the overlay (if any) still layers over them, keyed by audio_key,
         // which a metadata-only retag leaves unchanged.
-        let paths: Vec<PathBuf> = edits.iter().map(|e| e.path.clone()).collect();
+        let paths: Vec<PathBuf> = resolved.iter().map(|e| e.path.clone()).collect();
         self.rescan_after_embed(&paths);
         Ok(report)
     }
@@ -7411,6 +7430,41 @@ mod tests {
             Some(test_loudness(-9.5)),
             "views_by() overlays loudness too"
         );
+    }
+
+    /// Regression (CRITICAL): an Embed apply arrives with an EMPTY path (the app keys
+    /// edits on audio_key and leaves `path` unset), so the host MUST resolve the real
+    /// file from audio_key before writing. Without that resolution every embed write
+    /// failed `guard_target("")` and nothing was ever stamped into the files. A WAV
+    /// carries RIFF INFO tags, enough to prove the path resolved and the write landed.
+    #[test]
+    fn embed_apply_resolves_the_file_path_from_audio_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("t.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        let key = h.views_by(BrowseAxis::ArtistAlbumTrack)[0].audio_key;
+        assert_ne!(key, 0, "a real PCM track carries a stable audio key");
+
+        let report = h
+            .apply_metadata_edits(
+                &[TrackEdit {
+                    audio_key: key,
+                    path: PathBuf::new(), // empty, exactly as the app sends it
+                    fields: vec![(MetaField::Title, Some("Embedded Title".to_owned()))],
+                }],
+                MetaDest::Embed,
+                true,
+            )
+            .expect("the embed apply runs");
+        assert_eq!(
+            report.applied, 1,
+            "the host resolved the path from audio_key and the write landed: {:?}",
+            report.failed
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
 
     // ---- Metadata overlay: host-owned merge + apply_metadata_edits write path ----

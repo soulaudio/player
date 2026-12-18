@@ -22044,7 +22044,7 @@ fn finish_apply_records_the_report_and_clears_the_busy_flag() {
         applied: 2,
         failed: vec![(7, "locked".to_string())],
     };
-    finish_apply(&mut s, Ok(report));
+    finish_apply(&mut s, Ok(report), &[]);
     assert!(!s.metadata_mgr.applying, "the busy flag is cleared");
     let stored = s
         .metadata_mgr
@@ -22063,7 +22063,7 @@ fn finish_apply_records_the_report_and_clears_the_busy_flag() {
 
     // A hard error clears the report and leaves a failure notice.
     s.metadata_mgr.applying = true;
-    finish_apply(&mut s, Err(std::io::Error::other("disk full")));
+    finish_apply(&mut s, Err(std::io::Error::other("disk full")), &[]);
     assert!(!s.metadata_mgr.applying);
     assert!(
         s.metadata_mgr.last_report.is_none(),
@@ -22092,6 +22092,7 @@ fn finish_apply_keeps_edits_on_failure_or_cancel_and_clears_on_clean_success() {
             applied: 1,
             failed: vec![(2, "locked".to_string())],
         }),
+        &[(1, UiField::Title)],
     );
     assert_eq!(
         s.metadata_mgr.manual_value(1, UiField::Title),
@@ -22106,6 +22107,7 @@ fn finish_apply_keeps_edits_on_failure_or_cancel_and_clears_on_clean_success() {
             applied: 1,
             failed: vec![],
         }),
+        &[(1, UiField::Title)],
     );
     assert_eq!(
         s.metadata_mgr.manual_value(1, UiField::Title),
@@ -22124,11 +22126,43 @@ fn finish_apply_keeps_edits_on_failure_or_cancel_and_clears_on_clean_success() {
             applied: 0,
             failed: vec![],
         }),
+        &[(1, UiField::Title)],
     );
     assert_eq!(
         s.metadata_mgr.manual_value(1, UiField::Title),
         Some("Edited2"),
         "a cancelled batch keeps edits (the unwritten tracks are not lost)"
+    );
+}
+
+/// Finding 2 regression: an edit made WHILE an apply is in flight (not in the batch)
+/// must survive finish_apply, which clears only the pairs the batch actually wrote.
+#[test]
+fn finish_apply_keeps_edits_made_after_the_apply_started() {
+    use crate::metadata_manager::UiField;
+    let mut s = State::new(PlayerHandle::offline());
+    // The batch wrote (1, Title). While it ran, the user edited (2, Artist).
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Written".into());
+    s.metadata_mgr
+        .set_manual(2, UiField::Artist, "In progress".into());
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![],
+        }),
+        &[(1, UiField::Title)],
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        None,
+        "the written edit is cleared"
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(2, UiField::Artist),
+        Some("In progress"),
+        "the edit made during the apply survives"
     );
 }
 

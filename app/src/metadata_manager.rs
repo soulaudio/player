@@ -643,6 +643,19 @@ impl MetadataManager {
         self.reset_history();
     }
 
+    /// Drop only the manual edits a successful Apply just WROTE (the batch's
+    /// `(key, field)` pairs), keeping any edit made AFTER the apply started (not in the
+    /// batch) so an in-flight write never erases newer in-progress work. Resets the
+    /// undo history to the surviving pending edits as the new written baseline.
+    pub(crate) fn clear_applied(&mut self, applied: &[(u64, UiField)]) {
+        for pair in applied {
+            self.manual.remove(pair);
+        }
+        self.editing = None;
+        self.selected.clear();
+        self.reset_history();
+    }
+
     /// Reset the undo history to a lone baseline = the current `manual` (on open
     /// and after an Apply writes the pending edits).
     fn reset_history(&mut self) {

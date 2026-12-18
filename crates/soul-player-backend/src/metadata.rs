@@ -515,17 +515,41 @@ impl EmbedWriter {
             );
         }
 
-        // Commit: optional backup, then atomic rename of the verified temp.
-        if self.make_backup {
+        // Commit: optional backup, flush the verified temp, then atomic rename.
+        let wrote_backup = if self.make_backup {
             let bak = backup_path(path);
-            fs::copy(path, &bak)
-                .map_err(|e| format!("cannot write backup {}: {e}", bak.display()))?;
-        }
+            // Preserve the PRISTINE original: only create the backup when one does not
+            // already exist, so a second embed of the same file does not overwrite the
+            // first `.bak` (the true original) with the already-modified file - and a
+            // user file that happens to be named `*.bak` is never clobbered.
+            if bak.exists() {
+                false
+            } else {
+                fs::copy(path, &bak)
+                    .map_err(|e| format!("cannot write backup {}: {e}", bak.display()))?;
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&bak)
+                    .and_then(|f| f.sync_all());
+                true
+            }
+        } else {
+            false
+        };
+        // Flush the verified temp's DATA to disk BEFORE the rename: the rename is
+        // ordering-atomic, but without this a power loss between the rename and
+        // writeback could leave the original replaced by a temp whose contents never
+        // reached disk. Opened for WRITE so FlushFileBuffers works on Windows.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot flush the rewritten file: {e}"))?;
         if let Err(e) = fs::rename(&tmp, path) {
-            // The original is still intact. Drop a backup we may have just written
-            // (it is only a copy of the untouched original) so a failed write
-            // leaves no litter behind.
-            if self.make_backup {
+            // The original is still intact. Drop a backup WE just wrote (only a copy of
+            // the untouched original) so a failed write leaves no litter; never remove a
+            // pre-existing backup.
+            if wrote_backup {
                 let _ = fs::remove_file(backup_path(path));
             }
             return Err(format!("cannot commit (rename) the rewritten file: {e}"));

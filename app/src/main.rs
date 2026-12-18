@@ -3502,6 +3502,14 @@ impl State {
     /// banner / universal toast / Settings warning share one scan per library
     /// change instead of re-scanning every frame. See [`needs_review_count_cache`].
     pub(crate) fn needs_review_count(&self) -> usize {
+        // A scan in flight means the library is still filling: its partial, not-yet-
+        // resolved rows would flag a jarring and WRONG "needs review" count, so hold
+        // the badge at 0 until the scan settles. The real count is computed on the
+        // completed library's fingerprint right after (this early return skips the
+        // cache, so the stale pre-scan value is never served either).
+        if self.tracks_scan_in_flight() {
+            return 0;
+        }
         let fp = self.library_fingerprint();
         if let Some((cfp, n)) = self.needs_review_count_cache.borrow().as_ref()
             && *cfp == fp

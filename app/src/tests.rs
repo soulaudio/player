@@ -1392,6 +1392,76 @@ fn scan_progress_shows_the_titlebar_activity_widget() {
     );
 }
 
+/// During discovery the total is still unknown (0): a determinate bar would read
+/// as stuck-empty and the count would print a confusing "0 / 0". Show neither -
+/// just the breathing working icon - until there is a real fraction.
+#[test]
+fn a_scan_with_an_unknown_total_shows_no_determinate_bar_or_zero_count() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 0,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan-icon").is_some(),
+        "the working icon still shows while discovering"
+    );
+    assert!(
+        rt.find("titlebar-scan-bar").is_none(),
+        "no determinate bar before the total is known"
+    );
+    assert!(
+        rt.find("titlebar-scan-count").is_none(),
+        "no confusing '0 / 0' count"
+    );
+}
+
+/// The "needs review" badge is held at 0 while a scan is in flight: the partial,
+/// not-yet-resolved library would otherwise flash a wrong count. It reappears once
+/// the scan settles.
+#[test]
+fn the_needs_review_count_is_held_while_a_scan_runs() {
+    use soul_player_host::{TrackView, field_bits};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![TrackView {
+        audio_key: 1,
+        title: Some("T".into()),
+        artist: Some("A".into()),
+        album: Some("Al".into()),
+        inferred: field_bits::TITLE,
+        ..Default::default()
+    }];
+    assert_eq!(
+        s.needs_review_count(),
+        1,
+        "settled: the inferred track counts"
+    );
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 10,
+    });
+    assert_eq!(
+        s.needs_review_count(),
+        0,
+        "held at 0 while the library is still filling"
+    );
+    s.scan_progress = None;
+    assert_eq!(
+        s.needs_review_count(),
+        1,
+        "counts again once the scan settles"
+    );
+}
+
 /// Linux has no native window controls under a Rune custom titlebar (Rune
 /// places them on macOS/Windows only), and on Wayland, where a tiling
 /// compositor draws no titlebar at all, that left the window with NO way to

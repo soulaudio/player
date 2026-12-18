@@ -1788,6 +1788,10 @@ struct State {
     media_last_id: Option<u32>,
     media_last_playing: bool,
     media_last_stopped: bool,
+    /// Hash of the loaded track's last-pushed title/artist/album, so a Fix-Tags edit to
+    /// the CURRENTLY playing track (same id) re-pushes its metadata to the OS session
+    /// instead of leaving the stale title until the next track.
+    media_last_meta_rev: u64,
     media_last_push: Option<std::time::Instant>,
     /// Last now-playing id / play-state reflected in the system-tray menu (its header +
     /// Play/Pause label), so a tray refresh only rebuilds the native menu on a real change.
@@ -2298,6 +2302,7 @@ impl State {
             media_last_id: None,
             media_last_playing: false,
             media_last_stopped: true,
+            media_last_meta_rev: 0,
             media_last_push: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_id: None,
@@ -7491,15 +7496,27 @@ fn feed_media_session(s: &mut State) {
     // status. `now_playing_id.is_none()` alone misses it, because Stop leaves
     // the track loaded.
     let stopped_now = s.now_playing_id.is_none() || s.play_state == PlayState::Stopped;
+    // Hash the loaded track's displayed title/artist/album so a Fix-Tags edit to the
+    // currently-playing track (same id) re-pushes its metadata to the OS session.
+    let cur_meta_rev = s.now_playing_id.and_then(|id| s.track(id)).map_or(0, |t| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.title.hash(&mut h);
+        t.artist.hash(&mut h);
+        t.album.hash(&mut h);
+        h.finish()
+    });
     let prev = media_session::Snapshot {
         id: s.media_last_id,
         playing: s.media_last_playing,
         stopped: s.media_last_stopped,
+        meta_rev: s.media_last_meta_rev,
     };
     let cur = media_session::Snapshot {
         id: s.now_playing_id,
         playing: s.playing,
         stopped: stopped_now,
+        meta_rev: cur_meta_rev,
     };
     let since = s
         .media_last_push
@@ -7528,6 +7545,7 @@ fn feed_media_session(s: &mut State) {
     s.media_last_id = s.now_playing_id;
     s.media_last_playing = s.playing;
     s.media_last_stopped = stopped_now;
+    s.media_last_meta_rev = cur_meta_rev;
 }
 
 /// The window's native handle as an `isize` (Windows HWND) for the media session's

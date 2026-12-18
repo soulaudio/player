@@ -339,16 +339,23 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
             }
             MetaField::Year => {
                 if let Some(packed) = packed_year(value) {
+                    // One "Year" field, two stored dates (original + release). Set BOTH
+                    // so the edited year is authoritative regardless of the user's
+                    // Original|Release display toggle (`album_year` reads release_date
+                    // FIRST in Release mode, so writing only original_date left the edit
+                    // invisible there). Reversible: "Remove overlay" restores the
+                    // scanned dates.
                     view.original_date = packed;
+                    view.release_date = packed;
                 }
             }
             MetaField::Track => {
-                if let Ok(n) = value.trim().parse::<u16>() {
+                if let Some(n) = leading_num_segment(value).and_then(|s| s.parse::<u16>().ok()) {
                     view.track_no = n;
                 }
             }
             MetaField::Disc => {
-                if let Ok(n) = value.trim().parse::<u16>() {
+                if let Some(n) = leading_num_segment(value).and_then(|s| s.parse::<u16>().ok()) {
                     view.disc_no = n;
                 }
             }
@@ -392,6 +399,16 @@ fn meta_field_bit(field: MetaField) -> u16 {
 fn packed_year(value: &str) -> Option<u32> {
     let year: u32 = value.trim().parse().ok()?;
     (1..1 << 15).contains(&year).then_some(year << 9)
+}
+
+/// The leading integer segment of a track/disc value, tolerating the common "n/total"
+/// form ("3/12" -> "3"). The Manager's `is_valid_numeric` VALIDATES that form, so both
+/// apply paths (overlay here, embed in `plan_ops`) must accept it or a `"3/12"` edit is
+/// silently dropped (overlay) / hard-fails the whole track (embed). The "/total" part
+/// is informational and is not stored separately.
+fn leading_num_segment(value: &str) -> Option<&str> {
+    let lead = value.trim().split('/').next()?.trim();
+    (!lead.is_empty() && lead.bytes().all(|b| b.is_ascii_digit())).then_some(lead)
 }
 
 /// The destructive, file-touching metadata backend: stamps accepted tags straight
@@ -597,10 +614,11 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
         match value {
             None => ops.push(TagOp::Remove(key)),
             Some(v) if matches!(field, MetaField::Track | MetaField::Disc) => {
-                let n = v
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| format!("{} must be a number, got {v:?}", field.as_key()))?;
+                // Accept the "n/total" form the editor validates ("3/12" -> 3), matching
+                // the overlay apply path; the total is not stored.
+                let n: u32 = leading_num_segment(v)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("{} must be a number, got {v:?}", field.as_key()))?;
                 ops.push(TagOp::Set(key, n.to_string()));
             }
             // Artists / album-artists: write each as its own tag value so multiple
@@ -869,6 +887,59 @@ mod tests {
             field_bits::ARTIST,
             "only the overridden field's inferred bit clears"
         );
+    }
+
+    /// The "3/12" (track / total) form is VALID in the editor, so the overlay apply
+    /// path must take the leading number rather than silently dropping the edit (which
+    /// left the cell reverting to the scanned number after Apply).
+    #[test]
+    fn apply_overrides_accepts_the_n_of_total_track_disc_form() {
+        let mut view = TrackView {
+            audio_key: 1,
+            track_no: 1,
+            disc_no: 1,
+            ..Default::default()
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert(MetaField::Track, "3/12".to_string());
+        overrides.insert(MetaField::Disc, "2/2".to_string());
+        apply_overrides(&mut view, &overrides);
+        assert_eq!(view.track_no, 3, "the leading track number is taken");
+        assert_eq!(view.disc_no, 2, "the leading disc number is taken");
+    }
+
+    /// A Year override sets BOTH stored dates, so the edit shows whether the Albums
+    /// view reads original_date (Original mode) or release_date (Release mode) first.
+    #[test]
+    fn apply_overrides_year_sets_both_original_and_release_date() {
+        let mut view = TrackView {
+            audio_key: 1,
+            original_date: 1990 << 9,
+            release_date: 2005 << 9,
+            ..Default::default()
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert(MetaField::Year, "1971".to_string());
+        apply_overrides(&mut view, &overrides);
+        assert_eq!(view.original_date >> 9, 1971, "original_date year updated");
+        assert_eq!(
+            view.release_date >> 9,
+            1971,
+            "release_date year updated too (Release mode reads it first)"
+        );
+    }
+
+    /// The embed path accepts the same "n/total" form instead of hard-failing the whole
+    /// track with "must be a number".
+    #[test]
+    fn plan_ops_accepts_the_n_of_total_track_form() {
+        let ops = plan_ops(&[(MetaField::Track, Some("3/12".to_string()))])
+            .expect("\"3/12\" is accepted, not a hard error");
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            TagOp::Set(_, s) => assert_eq!(s, "3", "embeds the leading track number"),
+            _ => panic!("expected a Set op"),
+        }
     }
 
     #[test]

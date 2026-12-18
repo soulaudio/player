@@ -6151,11 +6151,21 @@ pub(crate) fn close_metadata_manager(s: &mut State) {
     s.metadata_mgr.hide();
 }
 
+/// Whether the current library is entirely remote (no local files). Embedding writes to
+/// local files, so for a remote-only library the embed destinations are unavailable and
+/// the effective destination is always the reversible overlay. The `all` short-circuits
+/// on the first local track, so a local/mixed library costs O(1).
+pub(crate) fn metadata_remote_only(s: &State) -> bool {
+    !s.library.is_empty() && s.library.iter().all(|t| t.remote_source.is_some())
+}
+
 pub(crate) fn request_metadata_apply(s: &mut State) {
     if s.metadata_mgr.applying || !s.metadata_mgr.has_pending_edits() {
         return;
     }
-    if matches!(s.metadata_mgr.dest, MetaDest::Embed | MetaDest::Both) {
+    // A remote-only library can't embed (no local files); the apply falls back to the
+    // overlay, which needs no "write to your files" confirm.
+    if !metadata_remote_only(s) && matches!(s.metadata_mgr.dest, MetaDest::Embed | MetaDest::Both) {
         s.metadata_mgr.confirm_embed = true;
         return;
     }
@@ -6226,7 +6236,13 @@ fn spawn_metadata_apply(s: &mut State) {
         }
         return;
     }
-    let dest = s.metadata_mgr.dest;
+    // Remote-only libraries can't embed; force the reversible overlay so a remote apply
+    // never fails every track on a path it can't resolve.
+    let dest = if metadata_remote_only(s) {
+        MetaDest::Overlay
+    } else {
+        s.metadata_mgr.dest
+    };
     let keep_backup = s.metadata_embed_backup;
     // The (track, field) pairs THIS batch writes, snapshotted before the edits move to
     // the worker: finish_apply removes exactly these on success, so an edit the user

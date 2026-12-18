@@ -623,6 +623,24 @@ fn split_multi(value: &str) -> Vec<String> {
 fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String> {
     let mut ops = Vec::with_capacity(fields.len());
     for (field, value) in fields {
+        // Year writes BOTH the recording (release) date AND the original date, mirroring
+        // the overlay (which sets both stored dates), so an Original-preferring display
+        // reflects an embedded year edit too - RecordingDate alone left original_date
+        // stale and the edit looked like it did not take.
+        if *field == MetaField::Year {
+            match value {
+                None => {
+                    ops.push(TagOp::Remove(ItemKey::RecordingDate));
+                    ops.push(TagOp::Remove(ItemKey::OriginalReleaseDate));
+                }
+                Some(v) => {
+                    let y = v.trim().to_string();
+                    ops.push(TagOp::Set(ItemKey::RecordingDate, y.clone()));
+                    ops.push(TagOp::Set(ItemKey::OriginalReleaseDate, y));
+                }
+            }
+            continue;
+        }
         let key = match field {
             MetaField::Title => ItemKey::TrackTitle,
             MetaField::Artist => ItemKey::TrackArtist,
@@ -950,6 +968,30 @@ mod tests {
             view.release_date >> 9,
             1971,
             "release_date year updated too (Release mode reads it first)"
+        );
+    }
+
+    /// The embed Year write stamps BOTH the recording (release) date and the original
+    /// date, mirroring the overlay, so an Original-preferring display reflects it (writing
+    /// only RecordingDate left original_date stale and the edit looked like it did not
+    /// take).
+    #[test]
+    fn plan_ops_year_writes_both_recording_and_original_date() {
+        let ops = plan_ops(&[(MetaField::Year, Some("1998".to_string()))]).expect("year");
+        let dates: Vec<(ItemKey, String)> = ops
+            .into_iter()
+            .filter_map(|op| match op {
+                TagOp::Set(k, v) => Some((k, v)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            dates.contains(&(ItemKey::RecordingDate, "1998".to_string())),
+            "writes the recording date: {dates:?}"
+        );
+        assert!(
+            dates.contains(&(ItemKey::OriginalReleaseDate, "1998".to_string())),
+            "ALSO writes the original date: {dates:?}"
         );
     }
 

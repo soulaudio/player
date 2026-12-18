@@ -565,6 +565,13 @@ metadata.dest.both:
   zh: '两者'
   cs: 'Obojí'
   ja: '両方'
+metadata.dest.remoteDisabled:
+  en: 'Remote tracks have no local file to embed into. Changes save to the library overlay.'
+  de: 'Remote-Titel haben keine lokale Datei zum Einbetten. Änderungen werden im Bibliotheks-Overlay gespeichert.'
+  es: 'Las pistas remotas no tienen archivo local donde incrustar. Los cambios se guardan en la superposición de la biblioteca.'
+  zh: '远程曲目没有可写入标签的本地文件。更改将保存到资料库叠加层。'
+  cs: 'Vzdálené skladby nemají místní soubor pro vložení značek. Změny se uloží do překryvu knihovny.'
+  ja: 'リモートトラックには埋め込む先のローカルファイルがありません。変更はライブラリオーバーレイに保存されます。'
 metadata.dest.hintOverlay:
   en: 'Saved as a reversible overlay. Your audio files are not changed.'
   de: 'Als umkehrbares Overlay gespeichert. Deine Audiodateien werden nicht verändert.'

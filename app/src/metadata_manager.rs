@@ -915,7 +915,12 @@ impl MetadataManager {
         }
         by_key
             .into_iter()
-            .filter(|(_, fields)| !fields.is_empty())
+            // Skip tracks with no content key (audio_key == 0): the overlay keys on
+            // audio_key and the read-side merge skips 0, so an edit to a key-0 track
+            // could never show, and several key-0 tracks would otherwise share ONE
+            // overlay slot (edits bleeding across them) and leave a dead 0.. entry in
+            // the sidecar. They are uneditable; drop their edits.
+            .filter(|(audio_key, fields)| *audio_key != 0 && !fields.is_empty())
             .map(|(audio_key, fields)| TrackEdit {
                 audio_key,
                 path: PathBuf::new(),
@@ -1473,6 +1478,20 @@ mod tests {
         );
         assert_eq!(edit.fields[0].0, MetaField::Title);
         assert_eq!(edit.fields[0].1.as_deref(), Some("Guessed"));
+    }
+
+    /// An edit on a track with NO content key (audio_key == 0) is DROPPED from the batch:
+    /// the overlay keys on audio_key and the read-side merge skips 0, so a key-0 edit
+    /// could never show and several key-0 tracks would otherwise share one overlay slot.
+    /// A keyed track's edit still comes through.
+    #[test]
+    fn pending_edits_drops_edits_on_a_zero_audio_key() {
+        let mut mgr = MetadataManager::default();
+        mgr.set_manual(0, UiField::Title, "No key".into());
+        mgr.set_manual(5, UiField::Title, "Keyed".into());
+        let edits = mgr.pending_edits();
+        assert_eq!(edits.len(), 1, "only the keyed track produces an edit");
+        assert_eq!(edits[0].audio_key, 5);
     }
 
     /// A helper library: three candidates, each with one inferred field at a

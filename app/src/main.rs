@@ -1858,6 +1858,8 @@ struct State {
     /// The device sync preview (new vs already-present) for the current selection;
     /// `Idle` until the user runs a device check, reset when the selection changes.
     import_diff: devices::DiffState,
+    /// Whether a device import also writes the user's playlists as `.m3u8` (dev import).
+    import_playlists: bool,
     /// Which device-dialog tab is showing (Info / Manage).
     devices_tab: devices::DeviceTab,
     /// Settings → Appearance (dev builds): hide the dev-only Device button from the
@@ -2362,6 +2364,7 @@ impl State {
             import_search: rune::TextEdit::new(""),
             import_axis: devices::ImportAxis::default(),
             import_diff: devices::DiffState::default(),
+            import_playlists: false,
             devices_tab: devices::DeviceTab::default(),
             hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.

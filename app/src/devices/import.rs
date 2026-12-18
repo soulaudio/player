@@ -29,6 +29,8 @@ pub(crate) struct ImportSummary {
     /// Album covers with an `.eink` rendering on the device (rendered now or already
     /// present).
     pub(crate) covers: usize,
+    /// Playlists written to the device as `.m3u8` (0 unless the toggle was on).
+    pub(crate) playlists: usize,
     /// Total bytes the selection occupies on the device (copied plus skipped).
     pub(crate) bytes: u64,
 }
@@ -442,6 +444,29 @@ pub(crate) fn playlist_m3u8(entries: &[M3uEntry]) -> String {
     out
 }
 
+/// Write each playlist as `{name}.m3u8` at the device root, keeping only entries whose
+/// target file is actually on the device now (so a playlist never points at a track the
+/// user did not import). Returns how many non-empty playlists were written. Best-effort:
+/// a playlist with no on-device tracks is skipped, and a write failure skips that one.
+pub(crate) fn write_playlists(drive: &Path, playlists: &[(String, Vec<M3uEntry>)]) -> usize {
+    let mut written = 0;
+    for (name, entries) in playlists {
+        let present: Vec<M3uEntry> = entries
+            .iter()
+            .filter(|e| drive.join(&e.rel_path).exists())
+            .cloned()
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        let file = drive.join(format!("{}.m3u8", sanitize(Some(name), "Playlist")));
+        if std::fs::write(&file, playlist_m3u8(&present)).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,5 +774,44 @@ mod tests {
         assert!(s.starts_with("#EXTM3U\n"), "has the EXTM3U header");
         assert!(s.contains("#EXTINF:180,A - One\nA/Album/01.flac\n"));
         assert!(s.contains("#EXTINF:-1,B - Two\nB/\u{c1}lbum/02.flac\n"));
+    }
+
+    #[test]
+    fn write_playlists_keeps_only_on_device_tracks() {
+        let tmp = std::env::temp_dir().join(format!("soul-import-pl-{}", std::process::id()));
+        let drive = tmp.join("drive");
+        write(&drive.join("A/Album/01.flac"), b"a");
+        write(&drive.join("A/Album/02.flac"), b"b");
+        let entry = |rel: &str, title: &str| M3uEntry {
+            rel_path: rel.to_owned(),
+            duration_secs: 100,
+            artist: "A".to_owned(),
+            title: title.to_owned(),
+        };
+        let playlists = vec![
+            (
+                "My Mix".to_owned(),
+                vec![
+                    entry("A/Album/01.flac", "One"),
+                    entry("A/Album/missing.flac", "Gone"), // not on the device
+                    entry("A/Album/02.flac", "Two"),
+                ],
+            ),
+            ("Empty".to_owned(), vec![entry("Nope/x.flac", "X")]), // all missing
+        ];
+
+        let n = write_playlists(&drive, &playlists);
+        assert_eq!(n, 1, "only the playlist with on-device tracks is written");
+        let m3u = std::fs::read_to_string(drive.join("My Mix.m3u8")).unwrap();
+        assert!(m3u.contains("A/Album/01.flac") && m3u.contains("A/Album/02.flac"));
+        assert!(
+            !m3u.contains("missing.flac"),
+            "a track not on the device is dropped"
+        );
+        assert!(
+            !drive.join("Empty.m3u8").exists(),
+            "an all-missing playlist is not written"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

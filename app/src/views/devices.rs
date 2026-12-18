@@ -315,14 +315,57 @@ fn import_manage(s: &State, p: &Palette) -> El {
     }
     body = body.child(sync_preview(&s.import_diff, p));
 
-    body.child(list).child(dialog::button(
-        "device-import-dsp",
-        "Import DSP profiles…".to_string(),
-        false,
-        false,
-        p,
-        |_s: &mut State| {},
-    ))
+    body.child(list)
+        .child(playlists_toggle(s.import_playlists, p))
+        .child(dialog::button(
+            "device-import-dsp",
+            "Import DSP profiles…".to_string(),
+            false,
+            false,
+            p,
+            |_s: &mut State| {},
+        ))
+}
+
+/// The "also copy playlists" checkbox: when on, a device import additionally writes the
+/// user's playlists as root-level `.m3u8` files (entries filtered to what landed on the
+/// device). A plain opt-in; off by default.
+fn playlists_toggle(on: bool, p: &Palette) -> El {
+    let checkbox = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .border(1.0, if on { p.primary } else { p.border })
+        .fill(if on { p.primary } else { p.card });
+    row()
+        .key("device-import-playlists")
+        .role("checkbox")
+        .label("Also copy playlists".to_string())
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(0.06))
+        .on_press(|s: &mut State| crate::devices::toggle_import_playlists(s))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("Also copy playlists".to_string())
+                        .font(type_::ITEM)
+                        .color(p.fg),
+                )
+                .child(
+                    text("Writes your playlists as .m3u8 on the device.".to_string())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary),
+                ),
+        )
 }
 
 /// The device sync preview: a "Check device" button plus a line showing how much of the
@@ -671,6 +714,9 @@ fn import_done_line(sum: &ImportSummary, p: &Palette) -> El {
     );
     if sum.skipped > 0 {
         msg.push_str(&format!(", {} already present", sum.skipped));
+    }
+    if sum.playlists > 0 {
+        msg.push_str(&format!(", {} playlists", sum.playlists));
     }
     text(msg).font(type_::CAPTION).color(p.online).wrap()
 }

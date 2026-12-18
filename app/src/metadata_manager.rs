@@ -633,6 +633,15 @@ impl MetadataManager {
         }
     }
 
+    /// EXPLICITLY clear `field` to empty: a KEPT empty-string override, distinct from
+    /// `set_manual("")` which REVERTS a pending edit (removes it). The write turns this
+    /// into a blank overlay value / a removed embedded tag, so the user can wipe a tag
+    /// they don't want rather than only revert their own edits.
+    pub(crate) fn clear_field(&mut self, key: u64, field: UiField) {
+        self.last_report = None;
+        self.manual.insert((key, field), String::new());
+    }
+
     /// Drop all pending manual edits (after a successful Apply has written them).
     /// Resets the undo history to the written baseline: an Apply is a commit
     /// point, not an undoable edit.
@@ -1492,6 +1501,35 @@ mod tests {
         let edits = mgr.pending_edits();
         assert_eq!(edits.len(), 1, "only the keyed track produces an edit");
         assert_eq!(edits[0].audio_key, 5);
+    }
+
+    /// `clear_field` records an EXPLICIT empty (a kept "" override) that `pending_edits`
+    /// emits as `Some("")`, distinct from `set_manual("")` which REVERTS (removes the
+    /// pending edit).
+    #[test]
+    fn clear_field_records_an_explicit_empty_distinct_from_revert() {
+        let mut mgr = MetadataManager::default();
+        mgr.set_manual(1, UiField::Title, "X".into());
+        mgr.clear_field(1, UiField::Title);
+        assert_eq!(
+            mgr.manual_value(1, UiField::Title),
+            Some(""),
+            "clear keeps an explicit empty"
+        );
+        let edits = mgr.pending_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0].fields[0].1.as_deref(),
+            Some(""),
+            "the clear is emitted as an empty value"
+        );
+        // set_manual with empty REVERTS (removes the override), unlike clear.
+        mgr.set_manual(1, UiField::Title, String::new());
+        assert_eq!(
+            mgr.manual_value(1, UiField::Title),
+            None,
+            "set_manual empty reverts"
+        );
     }
 
     /// A helper library: three candidates, each with one inferred field at a

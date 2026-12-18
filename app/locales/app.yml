@@ -341,6 +341,13 @@ metadata.none:
   zh: '（无）'
   cs: '(žádná)'
   ja: '(なし)'
+metadata.clearField:
+  en: 'Clear this tag (set it empty)'
+  de: 'Dieses Tag leeren'
+  es: 'Vaciar esta etiqueta'
+  zh: '清除此标签（设为空）'
+  cs: 'Vymazat tuto značku'
+  ja: 'このタグを空にする'
 metadata.multiHint:
   en: 'Separate several with ;'
   de: 'Mehrere mit ; trennen'

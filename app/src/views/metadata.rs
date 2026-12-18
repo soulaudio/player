@@ -1296,7 +1296,15 @@ fn labelled_edit_row(
     if field.is_multi_value() {
         return labelled_token_row(p, s, key, field, track, compact);
     }
-    row()
+    // The value the cell shows (pending manual edit, else the scanned/overlay value);
+    // a non-empty one gets a trailing clear (x) to wipe the tag to empty.
+    let effective = s
+        .metadata_mgr
+        .manual_value(key, field)
+        .map(str::to_string)
+        .or_else(|| field.value_of(track))
+        .unwrap_or_default();
+    let mut r = row()
         .center_y()
         .gap(space::MD)
         .min_w(0.0)
@@ -1306,7 +1314,34 @@ fn labelled_edit_row(
                 .color(p.text_secondary)
                 .min_w(space::XXL * 3.0),
         )
-        .child(current_cell(p, s, key, field, track))
+        .child(current_cell(p, s, key, field, track).grow(1.0).min_w(0.0));
+    if !effective.trim().is_empty() {
+        r = r.child(clear_field_button(key, field, p));
+    }
+    r
+}
+
+/// A small trailing "clear this tag to empty" x on a single-value detail cell that has
+/// a value. Distinct from reverting a pending edit (typing the cell empty): it records
+/// an explicit blank the write turns into an empty overlay value / a removed embedded
+/// tag. Keyboard/AT reachable; a hover tooltip names the action.
+fn clear_field_button(key: u64, field: UiField, p: &Palette) -> El {
+    el().key(format!("meta-clear-{key}-{}", field_slug(field)))
+        .role("button")
+        .label(t!("metadata.clearField").to_string())
+        .help(t!("metadata.clearField").to_string())
+        .focusable(true)
+        .center()
+        .px(space::XS)
+        .py(space::XXS)
+        .radius(radius::XS)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(fx::HOVER))
+        .child(icon(&icons::X, 12.0).color(p.text_secondary))
+        .on_press(move |s: &mut State| {
+            s.metadata_mgr.clear_field(key, field);
+            s.metadata_mgr.push_history();
+        })
 }
 
 /// The width cap a chip value gets before it ellipsizes: tighter in the compact
@@ -1568,7 +1603,13 @@ fn current_cell(p: &Palette, s: &State, key: u64, field: UiField, track: &TrackV
         .unwrap_or_default();
     let seed = value.clone();
     let (shown, color) = if value.is_empty() {
-        (t!("metadata.none").to_string(), p.text_secondary.alpha(0.6))
+        // An explicit clear (a kept empty manual override) is a PENDING change: show the
+        // placeholder in the accent so it reads as edited, not as a never-set field.
+        if manual.is_some() {
+            (t!("metadata.none").to_string(), p.primary)
+        } else {
+            (t!("metadata.none").to_string(), p.text_secondary.alpha(0.6))
+        }
     } else if manual.is_some() {
         (value, p.primary)
     } else {
@@ -2867,6 +2908,36 @@ mod tests {
             rt.state.metadata_mgr.manual_value(1, UiField::Album),
             None,
             "clicking Set with an empty value does nothing (the button is disabled)"
+        );
+    }
+
+    /// e2e: a populated single-value cell shows a clear (x); clicking it records an
+    /// EXPLICIT empty (Some("")) - a wipe, distinct from reverting a pending edit.
+    #[test]
+    fn a_populated_cell_shows_a_clear_x_that_wipes_the_tag() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "A Title",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.expanded.insert(1); // show the per-track detail editor
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        assert!(
+            rt.find("meta-clear-1-title").is_some(),
+            "the clear x shows on the populated Title cell"
+        );
+        click(&mut rt, "meta-clear-1-title");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Title),
+            Some(""),
+            "clicking clear records an explicit empty, not a revert"
         );
     }
 

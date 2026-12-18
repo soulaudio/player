@@ -338,7 +338,11 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                 view.album_artists.clear();
             }
             MetaField::Year => {
-                if let Some(packed) = packed_year(value) {
+                if value.trim().is_empty() {
+                    // Explicit clear: blank both stored dates.
+                    view.original_date = 0;
+                    view.release_date = 0;
+                } else if let Some(packed) = packed_year(value) {
                     // One "Year" field, two stored dates (original + release). Set BOTH
                     // so the edited year is authoritative regardless of the user's
                     // Original|Release display toggle (`album_year` reads release_date
@@ -350,12 +354,20 @@ pub fn apply_overrides(view: &mut TrackView, overrides: &HashMap<MetaField, Stri
                 }
             }
             MetaField::Track => {
-                if let Some(n) = leading_num_segment(value).and_then(|s| s.parse::<u16>().ok()) {
+                if value.trim().is_empty() {
+                    view.track_no = 0; // explicit clear: no track number
+                } else if let Some(n) =
+                    leading_num_segment(value).and_then(|s| s.parse::<u16>().ok())
+                {
                     view.track_no = n;
                 }
             }
             MetaField::Disc => {
-                if let Some(n) = leading_num_segment(value).and_then(|s| s.parse::<u16>().ok()) {
+                if value.trim().is_empty() {
+                    view.disc_no = 0; // explicit clear: no disc number
+                } else if let Some(n) =
+                    leading_num_segment(value).and_then(|s| s.parse::<u16>().ok())
+                {
                     view.disc_no = n;
                 }
             }
@@ -628,15 +640,15 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
         // reflects an embedded year edit too - RecordingDate alone left original_date
         // stale and the edit looked like it did not take.
         if *field == MetaField::Year {
-            match value {
+            // None (revert) and an explicit empty (clear) both REMOVE both date tags.
+            match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
                 None => {
                     ops.push(TagOp::Remove(ItemKey::RecordingDate));
                     ops.push(TagOp::Remove(ItemKey::OriginalReleaseDate));
                 }
-                Some(v) => {
-                    let y = v.trim().to_string();
-                    ops.push(TagOp::Set(ItemKey::RecordingDate, y.clone()));
-                    ops.push(TagOp::Set(ItemKey::OriginalReleaseDate, y));
+                Some(y) => {
+                    ops.push(TagOp::Set(ItemKey::RecordingDate, y.to_string()));
+                    ops.push(TagOp::Set(ItemKey::OriginalReleaseDate, y.to_string()));
                 }
             }
             continue;
@@ -655,6 +667,9 @@ fn plan_ops(fields: &[(MetaField, Option<String>)]) -> Result<Vec<TagOp>, String
         };
         match value {
             None => ops.push(TagOp::Remove(key)),
+            // An explicit clear (a kept empty value) REMOVES the tag, like `None`, so a
+            // cleared field ends up absent from the file rather than written blank.
+            Some(v) if v.trim().is_empty() => ops.push(TagOp::Remove(key)),
             Some(v) if matches!(field, MetaField::Track | MetaField::Disc) => {
                 // Accept the "n/total" form the editor validates ("3/12" -> 3), matching
                 // the overlay apply path; the total is not stored.
@@ -1006,6 +1021,47 @@ mod tests {
             TagOp::Set(_, s) => assert_eq!(s, "3", "embeds the leading track number"),
             _ => panic!("expected a Set op"),
         }
+    }
+
+    /// An explicit clear (an empty value) BLANKS the field in the overlay: a string
+    /// field goes empty, Year zeros both dates, Track zeros its number.
+    #[test]
+    fn apply_overrides_clears_fields_to_empty() {
+        let mut view = TrackView {
+            audio_key: 1,
+            title: Some("Old Title".into()),
+            original_date: 1990 << 9,
+            release_date: 1990 << 9,
+            track_no: 5,
+            ..Default::default()
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert(MetaField::Title, String::new());
+        overrides.insert(MetaField::Year, String::new());
+        overrides.insert(MetaField::Track, String::new());
+        apply_overrides(&mut view, &overrides);
+        assert_eq!(view.title.as_deref(), Some(""), "title blanked");
+        assert_eq!(view.original_date, 0, "original date cleared");
+        assert_eq!(view.release_date, 0, "release date cleared");
+        assert_eq!(view.track_no, 0, "track number cleared");
+    }
+
+    /// The embed path turns an explicit clear into a tag REMOVE (not an empty value),
+    /// so a cleared field ends up absent from the file; Year clear removes both dates.
+    #[test]
+    fn plan_ops_empty_value_removes_the_tag() {
+        let ops = plan_ops(&[(MetaField::Comment, Some(String::new()))]).expect("clear comment");
+        assert_eq!(ops.len(), 1);
+        assert!(
+            matches!(ops[0], TagOp::Remove(_)),
+            "a cleared field removes the tag"
+        );
+        let ops = plan_ops(&[(MetaField::Year, Some(String::new()))]).expect("clear year");
+        assert_eq!(ops.len(), 2);
+        assert!(
+            ops.iter().all(|op| matches!(op, TagOp::Remove(_))),
+            "a cleared year removes both date tags"
+        );
     }
 
     #[test]

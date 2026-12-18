@@ -25389,6 +25389,41 @@ fn device_import_artist_axis_lists_and_selects_by_artist() {
     );
 }
 
+/// The device sync preview renders a "Check device" button and, once a diff is ready,
+/// a result line summarising new vs already-present files.
+#[test]
+fn device_import_sync_preview_shows_new_vs_present() {
+    use crate::devices::{DiffState, ImportDiff};
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2);
+    s.import_selection = std::iter::once(0u32).collect();
+    s.import_diff = DiffState::Ready(ImportDiff {
+        new_files: 3,
+        new_bytes: 1_200_000,
+        present_files: 2,
+        present_bytes: 500_000,
+    });
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-diff").is_some(),
+        "the Check device button renders"
+    );
+    assert!(
+        rt.find("device-import-diff-result").is_some(),
+        "the computed sync preview line renders when a diff is ready"
+    );
+}
+
 /// A running firmware flash renders the phased flash progress UI (keyed), while it is
 /// downloading the image, in place of the Update button.
 #[test]

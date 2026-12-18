@@ -1855,6 +1855,9 @@ struct State {
     import_search: rune::TextEdit,
     /// Which axis the device-import checklist groups by: albums or artists.
     import_axis: devices::ImportAxis,
+    /// The device sync preview (new vs already-present) for the current selection;
+    /// `Idle` until the user runs a device check, reset when the selection changes.
+    import_diff: devices::DiffState,
     /// Which device-dialog tab is showing (Info / Manage).
     devices_tab: devices::DeviceTab,
     /// Settings → Appearance (dev builds): hide the dev-only Device button from the
@@ -2358,6 +2361,7 @@ impl State {
             import_selection: std::collections::BTreeSet::new(),
             import_search: rune::TextEdit::new(""),
             import_axis: devices::ImportAxis::default(),
+            import_diff: devices::DiffState::default(),
             devices_tab: devices::DeviceTab::default(),
             hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.

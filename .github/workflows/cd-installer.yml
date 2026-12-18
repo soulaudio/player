@@ -64,7 +64,7 @@ env:
   # is exercised by a genuine gate failure.
   EXPECT: ${{ inputs.inject-failure && '0.0.0-rollback-drill' || inputs.version }}
   PREVIOUS: ${{ inputs.previous }}
-  SOUL_PLAYER_SKIP_RUN_CHECK: ${{ inputs.skip-run-check && '1' || '' }}
+  SOUL_AUDIO_PLAYER_SKIP_RUN_CHECK: ${{ inputs.skip-run-check && '1' || '' }}
 
 jobs:
   linux:
@@ -166,7 +166,7 @@ jobs:
       - name: Install, update, uninstall through the installer
         run: |
           docker run --rm --network host \
-            -e SOUL_PLAYER_SKIP_RUN_CHECK -e SOUL_PLAYER_INSTALL_URL -e SOUL_PLAYER_RELEASES_URL \
+            -e SOUL_AUDIO_PLAYER_SKIP_RUN_CHECK -e SOUL_AUDIO_PLAYER_INSTALL_URL -e SOUL_AUDIO_PLAYER_RELEASES_URL \
             -v "$PWD/packaging/test-install.sh:/test-install.sh:ro" \
             "${{ matrix.image }}" \
             sh -c '${{ matrix.prep }} >/dev/null 2>&1 || true; sh /test-install.sh ${{ matrix.mode }} "$0" "$1"' "$EXPECT" "${PREVIOUS#v}"

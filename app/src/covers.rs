@@ -16,7 +16,7 @@
 /// it survives retags, renumbers and moves. [`Path`](Self::Path) keeps the pre-uid
 /// [`soul_player_host::album_identity_key`] form (album folder + title), used only
 /// for an ephemeral source (`source_uid == 0`, `Library::scan` / the
-/// `SOUL_PLAYER_FOLDER` harness) and as the match key for migration / re-attach.
+/// `SOUL_AUDIO_PLAYER_FOLDER` harness) and as the match key for migration / re-attach.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AlbumIdentity {
     /// The durable album uid within its source.

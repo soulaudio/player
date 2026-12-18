@@ -597,7 +597,7 @@ jobs:
             # stderr is kept: a failed render otherwise reports only a missing
             # file, which says nothing about why.
             xvfb-run -a -s "-screen 0 1600x1000x24" \
-              env SOUL_PLAYER_FOLDER=testdata SOUL_PLAYER_NO_UPDATE=1 \
+              env SOUL_AUDIO_PLAYER_FOLDER=testdata SOUL_AUDIO_PLAYER_NO_UPDATE=1 \
               app/target/release/soul-audio-player \
                 --snap "dist/screenshot-$1.png" --size 1400x900 ${2:+--scene "$2"} \
               >"$RUNNER_TEMP/shot-$1.log" 2>&1 || true
@@ -729,8 +729,8 @@ jobs:
           dbus-run-session -- bash -c '
             xvfb-run -a -s "-screen 0 1280x800x24" \
               flatpak run --user --socket=x11 \
-                --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
-                --env=SOUL_PLAYER_NO_UPDATE=1 \
+                --env=SOUL_AUDIO_PLAYER_FOLDER="$HOME/Music" \
+                --env=SOUL_AUDIO_PLAYER_NO_UPDATE=1 \
                 co.soulaudio.player >"$RUNNER_TEMP/fp-run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \
@@ -768,7 +768,7 @@ jobs:
           data="$HOME/.var/app/co.soulaudio.player"
           find "$data" -maxdepth 2 -type d
           [ -d "$data/config/soul-audio-player" ] || { echo "::error::the sandboxed run wrote no settings"; exit 1; }
-          out=$(flatpak run --user --env=SOUL_PLAYER_NO_UPDATE=1 co.soulaudio.player --uninstall)
+          out=$(flatpak run --user --env=SOUL_AUDIO_PLAYER_NO_UPDATE=1 co.soulaudio.player --uninstall)
           echo "$out"
           for d in config/soul-audio-player cache/soul-audio-player .local/state/soul-audio-player; do
             [ ! -e "$data/$d" ] || { echo "::error::--uninstall left $data/$d"; exit 1; }
@@ -808,8 +808,8 @@ jobs:
           dbus-run-session -- bash -c '
             xvfb-run -a -s "-screen 0 1280x800x24" \
               flatpak run --user --socket=x11 \
-                --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
-                --env=SOUL_PLAYER_NO_UPDATE=1 \
+                --env=SOUL_AUDIO_PLAYER_FOLDER="$HOME/Music" \
+                --env=SOUL_AUDIO_PLAYER_NO_UPDATE=1 \
                 co.soulaudio.player >"$RUNNER_TEMP/fp-bundle-run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \

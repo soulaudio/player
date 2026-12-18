@@ -380,7 +380,7 @@ fn metadata_button(s: &State, p: &Palette) -> El {
 /// the muted app version on the right, under a top border.
 fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
     let active = gear_is_selected(mode, s.route);
-    row()
+    let mut footer = row()
         .key("settings-footer")
         .w_full()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
@@ -414,14 +414,37 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                     .press(p.fg.alpha(fx::PRESS))
             }
         })
-        .child(metadata_button(s, p))
-        .child(
-            text(VERSION)
-                .font(type_::LABEL.mono())
-                .color(p.text_secondary.alpha(0.6))
-                .grow(1.0)
-                .align(Align::End),
-        )
+        .child(metadata_button(s, p));
+    // The dev-only hardware device manager button, immediately next to the gear.
+    // Hidden in shipped releases (see `crate::devices::enabled`) and when the
+    // developer has hidden it via Settings → Appearance; the glyph tints primary
+    // while its dialog is open.
+    if crate::devices::enabled() && !s.hide_device_manager {
+        footer = footer.child(
+            el().key("nav-device")
+                .role("button")
+                .label(t!("device.title").to_string())
+                .focusable(true)
+                .padding(space::SNUG)
+                .radius(radius::MD)
+                .cursor(Cursor::Pointer)
+                .hover(p.fg.alpha(fx::HOVER))
+                .press(p.fg.alpha(fx::PRESS))
+                .on_press(crate::toggle_device_manager)
+                .child(icon(&icons::DEVICE, 16.0).color(if s.devices_open {
+                    p.primary
+                } else {
+                    p.text_secondary
+                })),
+        );
+    }
+    footer.child(
+        text(VERSION)
+            .font(type_::LABEL.mono())
+            .color(p.text_secondary.alpha(0.6))
+            .grow(1.0)
+            .align(Align::End),
+    )
 }
 
 /// The geometry a resize drag resolves to, from the width at press and the

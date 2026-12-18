@@ -166,7 +166,7 @@ set* and hides both untouched commit and GPU memory):
 - `\GPU Process Memory(pid_*)\Dedicated Usage` + `Shared Usage` - GPU memory, its own axis.
 
 `scripts/measure-ram.ps1 -Name soul-audio-player` prints all of these for a running build.
-Launch the app against a real library first: `SOUL_PLAYER_FOLDER=E:/audio-library` autoloads
+Launch the app against a real library first: `SOUL_AUDIO_PLAYER_FOLDER=E:/audio-library` autoloads
 it before the window opens.
 
 ### Measured baseline (release, E:/audio-library ~5700 tracks, idle)
@@ -189,7 +189,7 @@ run:
 
 ```
 cargo build --release --features dhat-heap --bin soul-audio-player
-SOUL_PLAYER_FOLDER=E:/audio-library SOUL_DHAT_SECS=90 \
+SOUL_AUDIO_PLAYER_FOLDER=E:/audio-library SOUL_DHAT_SECS=90 \
   ./target/release/soul-audio-player     # loads the library, settles, flushes, exits
 ```
 

@@ -64,7 +64,7 @@ pub(crate) struct UpdateUi {
     /// Settings switch: download in the background, install on quit.
     pub(crate) auto_install: bool,
     /// Whether this build updates at all (release build, no
-    /// `SOUL_PLAYER_NO_UPDATE`). Off, the page says so instead of offering buttons.
+    /// `SOUL_AUDIO_PLAYER_NO_UPDATE`). Off, the page says so instead of offering buttons.
     pub(crate) supported: bool,
     /// When `supported` is false, whether that is because a package manager
     /// owns this install (apt / dnf / flatpak) rather than because the build
@@ -149,7 +149,7 @@ impl UpdateUi {
     }
 }
 
-/// Start the background schedule (release builds, unless `SOUL_PLAYER_NO_UPDATE`):
+/// Start the background schedule (release builds, unless `SOUL_AUDIO_PLAYER_NO_UPDATE`):
 /// a check at launch, then every `update::interval()` (jittered; sooner after a
 /// failure) while "Check for updates automatically" is on.
 pub(crate) fn start(ah: AppHandle<State>) {

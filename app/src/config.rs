@@ -294,6 +294,12 @@ struct Config {
     /// `album_artists_only` on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artist_credit_view: Option<ArtistCreditView>,
+    /// Settings → Appearance (dev builds only): hide the dev-only Devices button in
+    /// the sidebar. The device manager itself is gated by `crate::devices::enabled`;
+    /// this just removes the button for developers who do not want it taking up room.
+    /// Opt-in (default off = the button shows whenever the manager is enabled).
+    #[serde(default)]
+    hide_device_manager: bool,
     /// Settings -> Music Data: the Metadata Manager's default write destination for a
     /// FRESH review session: `"overlay"` | `"embed"` | `"both"`. Stored as a token rather
     /// than the host's `MetaDest` directly (`soul-player-host` carries no serde dependency
@@ -515,6 +521,7 @@ impl Default for Config {
             history_retention: "off".into(),
             album_artists_only: false,
             artist_credit_view: None,
+            hide_device_manager: false,
             metadata_default_dest: "overlay".into(),
             metadata_embed_backup: true,
         }
@@ -1032,6 +1039,19 @@ pub fn load_history_enabled() -> bool {
 pub fn save_history_enabled(on: bool) {
     let mut c = load();
     c.history_enabled = on;
+    save(&c);
+}
+
+/// Settings → Appearance (dev builds): whether the dev-only Devices button is hidden
+/// from the sidebar. Default `false` (shown whenever `crate::devices::enabled`).
+pub fn load_hide_device_manager() -> bool {
+    load().hide_device_manager
+}
+
+/// Persist the hide-Devices-button preference.
+pub fn save_hide_device_manager(on: bool) {
+    let mut c = load();
+    c.hide_device_manager = on;
     save(&c);
 }
 
@@ -2645,6 +2665,7 @@ mod tests {
             history_retention: "1y".into(),
             album_artists_only: true,
             artist_credit_view: Some(ArtistCreditView::Performers),
+            hide_device_manager: true,
             metadata_default_dest: "embed".into(),
             metadata_embed_backup: false,
         };
@@ -2683,6 +2704,7 @@ mod tests {
         );
         assert_eq!(back.history_retention, "1y");
         assert!(back.radio_autoplay, "radio-autoplay round-trips");
+        assert!(back.hide_device_manager, "hide-device-manager round-trips");
         assert_eq!(
             back.artist_credit_view,
             Some(ArtistCreditView::Performers),
@@ -2746,6 +2768,16 @@ mod tests {
         assert!(load_minimize_to_tray());
         save_minimize_to_tray(false);
         assert!(!load_minimize_to_tray());
+    }
+
+    #[test]
+    fn hide_device_manager_round_trips_and_defaults_to_shown() {
+        let _g = use_test_config_dir();
+        assert!(!load_hide_device_manager(), "shown by default"); // opt-in to hide
+        save_hide_device_manager(true);
+        assert!(load_hide_device_manager());
+        save_hide_device_manager(false);
+        assert!(!load_hide_device_manager());
     }
 
     #[test]

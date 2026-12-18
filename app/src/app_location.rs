@@ -78,10 +78,10 @@ pub fn classify(bundle: &Path, mounts: &[PathBuf], apps_dirs: &[PathBuf]) -> Pla
     }
 }
 
-/// Where a move puts the app: `SOUL_PLAYER_APPLICATIONS_DIR` (tests), else
+/// Where a move puts the app: `SOUL_AUDIO_PLAYER_APPLICATIONS_DIR` (tests), else
 /// `/Applications` when this user can write to it, else `~/Applications`.
 pub fn applications_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SOUL_PLAYER_APPLICATIONS_DIR") {
+    if let Some(d) = std::env::var_os("SOUL_AUDIO_PLAYER_APPLICATIONS_DIR") {
         return PathBuf::from(d);
     }
     let system = PathBuf::from("/Applications");
@@ -99,7 +99,7 @@ fn apps_dirs() -> Vec<PathBuf> {
     if let Some(h) = dirs::home_dir() {
         v.push(h.join("Applications"));
     }
-    if let Some(d) = std::env::var_os("SOUL_PLAYER_APPLICATIONS_DIR") {
+    if let Some(d) = std::env::var_os("SOUL_AUDIO_PLAYER_APPLICATIONS_DIR") {
         v.push(PathBuf::from(d));
     }
     // Compared with a resolved bundle path, so resolve these too.
@@ -288,7 +288,7 @@ pub fn finish_move() {
     };
     // The moved copy is installed: it must not act on the request again.
     match std::process::Command::new(&exe)
-        .env_remove("SOUL_PLAYER_MOVE_TO_APPLICATIONS")
+        .env_remove("SOUL_AUDIO_PLAYER_MOVE_TO_APPLICATIONS")
         .spawn()
     {
         Ok(child) => tracing::info!(pid = child.id(), "started the moved app"),
@@ -313,10 +313,10 @@ pub fn finish_move() {
     }
 }
 
-/// `SOUL_PLAYER_MOVE_TO_APPLICATIONS`: accept the move at launch without asking
+/// `SOUL_AUDIO_PLAYER_MOVE_TO_APPLICATIONS`: accept the move at launch without asking
 /// (the release e2e drives the move with it).
 pub fn move_unattended() -> bool {
-    std::env::var_os("SOUL_PLAYER_MOVE_TO_APPLICATIONS").is_some()
+    std::env::var_os("SOUL_AUDIO_PLAYER_MOVE_TO_APPLICATIONS").is_some()
 }
 
 #[cfg(test)]

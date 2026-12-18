@@ -42,7 +42,7 @@ snap() { # snap <name> <scene|-> <theme> [folder_native] [size] [extra flags...]
   [ "$#" -gt 5 ] && extra=("${@:6}")
   local args=(--snap "$out/$name.png" --size "$size" --scale 2 --theme "$theme" "${extra[@]}")
   [ "$scene" != "-" ] && args+=(--scene "$scene")
-  SOUL_PLAYER_FOLDER="$folder" SOUL_PLAYER_NO_UPDATE=1 "$exe" "${args[@]}" >/dev/null 2>&1
+  SOUL_AUDIO_PLAYER_FOLDER="$folder" SOUL_AUDIO_PLAYER_NO_UPDATE=1 "$exe" "${args[@]}" >/dev/null 2>&1
   echo "  $out/$name.png"
 }
 

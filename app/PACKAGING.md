@@ -283,12 +283,12 @@ with a new key**, so rotate only with a plan (e.g. a one-time manual download).
 
 ### Disable / env
 
-- `SOUL_PLAYER_NO_UPDATE=1` turns the check off (the e2e harness sets it).
-- `SOUL_PLAYER_UPDATE_ENDPOINT=<url>` overrides the manifest URL, for a
+- `SOUL_AUDIO_PLAYER_NO_UPDATE=1` turns the check off (the e2e harness sets it).
+- `SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT=<url>` overrides the manifest URL, for a
   self-hosted update server, and how the updater tests point at a local one.
-- `SOUL_PLAYER_AUTO_INSTALL_UPDATE=1` installs a found update unattended instead
+- `SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE=1` installs a found update unattended instead
   of waiting for **Install & Restart** (the release e2e drives real updates with it).
-- `SOUL_PLAYER_UPDATE_INTERVAL_SECS=<n>` overrides the re-check interval (tests).
+- `SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS=<n>` overrides the re-check interval (tests).
 
 ### Settings → Updates
 

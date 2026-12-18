@@ -1656,7 +1656,7 @@ pub(crate) fn loudness_columns_toggle(on: bool, p: &Palette) -> El {
 /// Behavior: app-lifecycle preferences. Today just minimize-to-tray (keep running when
 /// the window is closed); a natural home for future "launch on startup" and similar.
 pub(crate) fn behavior_card(s: &State, p: &Palette) -> El {
-    card("behavior", p)
+    let mut c = card("behavior", p)
         .child(heading(
             t!("settings.behavior").to_string(),
             t!("settings.behaviorDesc").to_string(),
@@ -1686,7 +1686,63 @@ pub(crate) fn behavior_card(s: &State, p: &Palette) -> El {
                         ),
                 )
                 .child(minimize_to_tray_toggle(s.minimize_to_tray, p)),
+        );
+    // Dev-only: hide the Devices button from the sidebar. Shown only when the device
+    // manager is available (debug builds, or SOUL_AUDIO_PLAYER_DEVICE_MANAGER set), so
+    // a shipped release never renders this toggle.
+    if crate::devices::enabled() {
+        c = c.child(hide_device_manager_row(s, p));
+    }
+    c
+}
+
+/// The dev-only "hide the Devices button" row: label, description, and the toggle.
+fn hide_device_manager_row(s: &State, p: &Palette) -> El {
+    row()
+        .key("hide-device-manager-row")
+        .center_y()
+        .gap(space::SM)
+        .flex_wrap()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(space::XXS)
+                .child(
+                    text(t!("settings.hideDeviceManager").to_string())
+                        .font(type_::ITEM)
+                        .color(p.fg),
+                )
+                .child(
+                    text(t!("settings.hideDeviceManagerDesc").to_string())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary)
+                        .wrap(),
+                ),
         )
+        .child(hide_device_manager_toggle(s.hide_device_manager, p))
+}
+
+/// The hide-Devices-button on/off switch (a filled pill), persisted via
+/// `set_hide_device_manager`. Filled `primary` when the button is hidden.
+pub(crate) fn hide_device_manager_toggle(on: bool, p: &Palette) -> El {
+    el().key("hide-device-manager-toggle")
+        .role("button")
+        .label(t!("settings.hideDeviceManager").to_string())
+        .focusable(true)
+        .padding(space::SM)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .fill(if on { p.primary } else { p.muted })
+        .child(
+            text(if on {
+                t!("settings.on").to_string()
+            } else {
+                t!("settings.off").to_string()
+            })
+            .color(if on { p.bg } else { p.fg }),
+        )
+        .on_press(move |s: &mut State| crate::set_hide_device_manager(s, !s.hide_device_manager))
 }
 
 /// The minimize-to-tray on/off switch (a filled pill), persisted via

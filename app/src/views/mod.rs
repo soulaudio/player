@@ -7,6 +7,7 @@ pub mod artists;
 pub mod artwork_crop;
 pub mod cover_viewer;
 pub mod detail_page;
+pub mod devices;
 pub mod dialog;
 pub mod dropdown;
 pub mod eq_graph;

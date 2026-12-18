@@ -22,10 +22,10 @@
 //! - [`apply_pending`] runs once the run loop has returned (every quit hook has
 //!   run, the session is marked clean) and puts the staged update in place.
 //!
-//! Environment (tests / managed machines): `SOUL_PLAYER_NO_UPDATE` turns it all
-//! off, `SOUL_PLAYER_UPDATE_ENDPOINT` overrides the manifest URL,
-//! `SOUL_PLAYER_UPDATE_INTERVAL_SECS` the schedule, and
-//! `SOUL_PLAYER_AUTO_INSTALL_UPDATE` installs a found update at once and restarts
+//! Environment (tests / managed machines): `SOUL_AUDIO_PLAYER_NO_UPDATE` turns it all
+//! off, `SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT` overrides the manifest URL,
+//! `SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS` the schedule, and
+//! `SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE` installs a found update at once and restarts
 //! ([`install_immediately`]), how the release e2e drives real updates.
 #![forbid(unsafe_code)]
 
@@ -64,7 +64,7 @@ const MIN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30 * 60);
 
 /// Whether auto-update is active for this build. Release builds only, and never
-/// when `SOUL_PLAYER_NO_UPDATE` is set (the e2e harness sets it, so tests neither
+/// when `SOUL_AUDIO_PLAYER_NO_UPDATE` is set (the e2e harness sets it, so tests neither
 /// hit the network nor restart mid-run). Debug builds skip it too, there is no
 /// matching published release to pull.
 ///
@@ -74,7 +74,7 @@ const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30 * 60);
 /// in `~/Applications` and wrong, or outright impossible, for anything else.
 pub fn enabled() -> bool {
     !cfg!(debug_assertions)
-        && std::env::var_os("SOUL_PLAYER_NO_UPDATE").is_none()
+        && std::env::var_os("SOUL_AUDIO_PLAYER_NO_UPDATE").is_none()
         && !manager_owned(
             crate::in_flatpak(),
             std::env::var_os("APPIMAGE").is_some(),
@@ -140,11 +140,11 @@ pub fn managed_elsewhere() -> bool {
     )
 }
 
-/// The manifest URL to check. `SOUL_PLAYER_UPDATE_ENDPOINT` overrides it: handy
+/// The manifest URL to check. `SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT` overrides it: handy
 /// for a self-hosted update server, and how the tests point the updater at a
 /// local one; otherwise the stable GitHub Releases [`ENDPOINT`].
 fn endpoint() -> String {
-    std::env::var("SOUL_PLAYER_UPDATE_ENDPOINT").unwrap_or_else(|_| ENDPOINT.to_string())
+    std::env::var("SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT").unwrap_or_else(|_| ENDPOINT.to_string())
 }
 
 fn config(endpoint: &str) -> Result<Config> {
@@ -185,18 +185,18 @@ pub fn set_auto_install(on: bool) {
 }
 
 /// Install a found update at once and restart, unattended. Off unless
-/// `SOUL_PLAYER_AUTO_INSTALL_UPDATE` is set (the release e2e sets it to drive a
+/// `SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE` is set (the release e2e sets it to drive a
 /// real update; it also suits kiosk / managed machines).
 pub fn install_immediately() -> bool {
-    std::env::var_os("SOUL_PLAYER_AUTO_INSTALL_UPDATE").is_some()
+    std::env::var_os("SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE").is_some()
 }
 
 // ── Schedule ─────────────────────────────────────────────────────────────────
 
 /// The configured check interval: [`DEFAULT_INTERVAL`], or
-/// `SOUL_PLAYER_UPDATE_INTERVAL_SECS` (tests use a few seconds).
+/// `SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS` (tests use a few seconds).
 pub fn interval() -> Duration {
-    std::env::var("SOUL_PLAYER_UPDATE_INTERVAL_SECS")
+    std::env::var("SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| s > 0)
@@ -227,7 +227,7 @@ pub fn next_delay(interval: Duration, last_failed: bool, jitter: f64, floor: boo
 
 /// Whether the interval came from the test override (and so skips the floor).
 pub fn interval_overridden() -> bool {
-    std::env::var_os("SOUL_PLAYER_UPDATE_INTERVAL_SECS").is_some()
+    std::env::var_os("SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS").is_some()
 }
 
 /// A cheap jitter source in [0, 1), the clock's sub-second part. Good enough to

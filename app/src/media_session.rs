@@ -275,6 +275,10 @@ pub(crate) struct Snapshot {
     /// already paused. `Update::Playback` already distinguishes the two
     /// (`MediaPlayback::Stopped`); this is what gets that push SENT.
     pub stopped: bool,
+    /// A hash of the loaded track's displayed title/artist/album. A change with the
+    /// SAME id means the currently-playing track was retagged (a Fix-Tags edit), so the
+    /// OS session's track metadata is re-pushed even though the id did not change.
+    pub meta_rev: u64,
 }
 
 /// What the OS session needs pushed given a change in the now-playing snapshot.
@@ -293,7 +297,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// play/pause flip, and a periodic playback refresh (>= [`REFRESH_INTERVAL`])
 /// while a track is loaded. Nothing otherwise.
 pub(crate) fn decide_push(prev: &Snapshot, cur: &Snapshot, since_last: Duration) -> Push {
-    if prev.id != cur.id {
+    if prev.id != cur.id || (cur.id.is_some() && prev.meta_rev != cur.meta_rev) {
+        // A new track, OR the SAME loaded track whose displayed metadata changed (a
+        // Fix-Tags edit): republish the track metadata either way.
         Push::TrackAndPlayback
     } else if prev.playing != cur.playing
         || prev.stopped != cur.stopped
@@ -601,6 +607,7 @@ mod tests {
             id,
             playing,
             stopped: id.is_none(),
+            meta_rev: 0,
         }
     }
 
@@ -611,6 +618,7 @@ mod tests {
             id,
             playing: false,
             stopped: true,
+            meta_rev: 0,
         }
     }
 
@@ -654,6 +662,35 @@ mod tests {
         assert_eq!(
             decide_push(&snap(None, false), &snap(Some(1), true), Duration::ZERO),
             Push::TrackAndPlayback
+        );
+    }
+
+    /// Editing the CURRENTLY playing track's metadata (same id, changed meta_rev) must
+    /// re-push the track metadata so the OS session's title/artist/album refresh, rather
+    /// than keeping the stale title until the next track.
+    #[test]
+    fn decide_push_republishes_when_the_loaded_track_is_retagged() {
+        let before = Snapshot {
+            id: Some(1),
+            playing: true,
+            stopped: false,
+            meta_rev: 111,
+        };
+        let after = Snapshot {
+            id: Some(1),
+            playing: true,
+            stopped: false,
+            meta_rev: 222,
+        };
+        assert_eq!(
+            decide_push(&before, &after, Duration::ZERO),
+            Push::TrackAndPlayback,
+            "a retag of the loaded track re-pushes its metadata"
+        );
+        // No retag (same rev), same state, under the interval → nothing.
+        assert_eq!(
+            decide_push(&before, &before, Duration::from_millis(100)),
+            Push::Nothing
         );
     }
 

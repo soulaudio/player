@@ -95,13 +95,14 @@ pub use soul_audio_playlist::{
 };
 use soul_player_backend::RelinkError;
 pub use soul_player_backend::{
-    AlbumUidRef, ArtistCredit, BrowseAxis, Command, Cover, DiscSection, Event, GhostReason,
-    IDENTITY_VERSION, IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, Metadata,
-    NoopPersister, PlayState, QueueState, RepeatMode, ReplayGainMode, SCAN_CACHE_VERSION,
-    ScanCache, ScanPhase, ScanProgress, ScanStatePersister, SideKind, SideRole, SideView,
-    SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat, Tick, TrackLoudness, TrackRef,
-    TrackView, album_identity_key, album_tracklist, disc_track_key,
-    is_unlocated_album_identity_key, journal, unlocated_album_identity_key,
+    AlbumUidRef, ArtistCredit, BrowseAxis, Command, Cover, DiscSection, EmbedWriter, Event,
+    GhostReason, IDENTITY_VERSION, IdRemap, Identity, ImageFormat, LoudnessAnalysisMode, MetaField,
+    Metadata, MetadataWrite, NoopPersister, OverlayStore, PlayState, QueueState, RepeatMode,
+    ReplayGainMode, SCAN_CACHE_VERSION, ScanCache, ScanPhase, ScanProgress, ScanStatePersister,
+    SideKind, SideRole, SideView, SignalPath, SkipReason, SkippedGroup, SourceCodec, SourceFormat,
+    Tick, TrackEdit, TrackLoudness, TrackRef, TrackView, WriteReport, album_identity_key,
+    album_tracklist, apply_overrides, disc_track_key, field_bits, is_unlocated_album_identity_key,
+    journal, unlocated_album_identity_key,
 };
 
 /// The sanctioned media layer, re-exported so the app can reach it without a direct
@@ -1108,12 +1109,47 @@ struct Inner {
     /// costs a re-read); [`flush_scan_state`](PlayerHandle::flush_scan_state)
     /// forces a final write on exit.
     last_metadata_flush: Mutex<Option<std::time::Instant>>,
+    /// The HOST-owned, durable, reversible metadata overlay: accepted user edits
+    /// layered over the scanned catalog values, keyed by the retag-stable
+    /// `audio_key`. Owned here (not inside the swappable `Library`) because the
+    /// backend `Library` is cloned as an `Arc<dyn TrackSource>` into the playback
+    /// actor and is not mutable in place; a host-owned store is reachable for
+    /// writes ([`apply_metadata_edits`](PlayerHandle::apply_metadata_edits)) and
+    /// merged at the projection in [`views`](PlayerHandle::views) /
+    /// [`views_by`](PlayerHandle::views_by), the same host-owned-mutable-merged-
+    /// at-projection pattern as [`loudness_map`](Inner::loudness_map). Reloaded
+    /// from the published library's first-root `.soul/metadata/` on every
+    /// [`set_library`](PlayerHandle::set_library) (an empty, dirless store when
+    /// rootless), so its edits survive a library swap, they live on disk, and a
+    /// write persists synchronously before it returns.
+    metadata: Mutex<OverlayStore>,
 }
 
 /// How often the disposable metadata half is flushed to the persister while scans
 /// keep coming (identity is always written synchronously before a publish; this
 /// only throttles the re-extractable metadata).
 const METADATA_COALESCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Where a batch of metadata edits lands, the destination
+/// [`apply_metadata_edits`](PlayerHandle::apply_metadata_edits) writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaDest {
+    /// The reversible, non-destructive host overlay: the edits layer over the
+    /// scanned values (persisted to `.soul/metadata/overrides.toml`) and the next
+    /// [`views_by`](PlayerHandle::views_by) reflects them with NO library rebuild.
+    /// The audio files are never touched; a `None` field reverts to the scanned
+    /// value. The safe default.
+    Overlay,
+    /// The destructive file-tag embed: the edits are stamped straight INTO the
+    /// audio files (via the verified copy + atomic-rename [`EmbedWriter`]), then
+    /// the affected source roots are rescanned so the fresh on-disk tags replace
+    /// the stale projection. A `None` field REMOVES the embedded tag.
+    Embed,
+    /// Both, in order: apply the reversible overlay first, then embed into the
+    /// files and rescan. The overlay keeps a reversible record while the files
+    /// also carry the change.
+    Both,
+}
 
 /// The one UI contract both heads bind to. Owns the backend actor (spawned lazily
 /// on first playback), the current library, and an event fan-out.
@@ -1353,6 +1389,9 @@ impl PlayerHandle {
                 live_loudness: Arc::new(Mutex::new(LiveLoudnessFrame::default())),
                 persister: Mutex::new(Arc::new(NoopPersister)),
                 last_metadata_flush: Mutex::new(None),
+                // Empty + dirless until the first library is published; the first
+                // `set_library` points it at that library's `.soul/metadata/`.
+                metadata: Mutex::new(OverlayStore::default()),
             }),
         }
     }
@@ -1637,6 +1676,7 @@ impl PlayerHandle {
                         let mut views = backend.views();
                         self.mark_remote(&mut views);
                         self.mark_loudness(&mut views);
+                        self.mark_metadata(&mut views);
                         // Publish the preview so cover-art lookups (`art` -> `path_of`)
                         // resolve against it, not the stale published library.
                         *self
@@ -2922,6 +2962,7 @@ impl PlayerHandle {
             .unwrap_or_default();
         self.mark_remote(&mut views);
         self.mark_loudness(&mut views);
+        self.mark_metadata(&mut views);
         views
     }
 
@@ -2939,6 +2980,7 @@ impl PlayerHandle {
             .unwrap_or_default();
         self.mark_remote(&mut views);
         self.mark_loudness(&mut views);
+        self.mark_metadata(&mut views);
         views
     }
 
@@ -3003,6 +3045,30 @@ impl PlayerHandle {
                 && let Some(m) = map.get(&key)
             {
                 view.loudness = Some(*m);
+            }
+        }
+    }
+
+    /// Layer the host-owned metadata overlay (accepted user edits, keyed by the
+    /// retag-stable `audio_key`) over the freshly-projected views, the write-side
+    /// counterpart of [`mark_loudness`](Self::mark_loudness). Each overridden field
+    /// wins over the scanned value (see
+    /// [`apply_overrides`](soul_player_backend::apply_overrides)); a field with no
+    /// override is left as scanned. I/O-free: a single `Mutex` lock, an O(1)
+    /// early-out when nothing is overridden, then a per-view `HashMap` get keyed by
+    /// the view's own `audio_key` (filled by the backend projection). A `0`
+    /// audio_key (no content key) is skipped so a keyless track never collides with
+    /// an override on the sentinel key.
+    fn mark_metadata(&self, views: &mut [TrackView]) {
+        let overlay = self.inner.metadata.lock().expect("metadata mutex");
+        if overlay.is_empty() {
+            return;
+        }
+        for view in views {
+            if view.audio_key != 0
+                && let Some(overrides) = overlay.get(view.audio_key)
+            {
+                apply_overrides(view, overrides);
             }
         }
     }
@@ -3765,6 +3831,12 @@ impl PlayerHandle {
             let mut guard = self.inner.library.lock().expect("library mutex");
             guard.replace(Arc::clone(&lib))
         };
+        // Point the host-owned overlay at the newly-published library's first-root
+        // `.soul/metadata/`. The overlay is host-owned (not inside the swapped
+        // `Library`), so it is never lost on a swap; reloading from disk here lets
+        // its persisted edits survive the swap and tracks a root change, and is
+        // loss-free because every write persists synchronously before it returns.
+        self.reload_metadata_overlay(&lib);
         *self
             .inner
             .remote_library
@@ -3794,6 +3866,176 @@ impl PlayerHandle {
             }
         }
         *self.inner.last_remap.lock().expect("last_remap mutex") = remap;
+    }
+
+    /// Reload the host-owned metadata overlay from `lib`'s first-root
+    /// `.soul/metadata/` (an empty, dirless store when the library has no root), so
+    /// the overlay tracks the published library's root. Mirrors the old
+    /// backend-side `Library::load_overlay`, now that the overlay is host-owned.
+    /// Called on every [`set_library`](Self::set_library); loss-free because a
+    /// write persists to the same sidecar synchronously.
+    fn reload_metadata_overlay(&self, lib: &Library) {
+        let store = match lib.roots().first() {
+            Some(root) => OverlayStore::load(&root.join(".soul").join("metadata")),
+            None => OverlayStore::default(),
+        };
+        *self.inner.metadata.lock().expect("metadata mutex") = store;
+    }
+
+    /// Apply a batch of accepted metadata edits (`TrackEdit`s, each keyed by the
+    /// retag-stable `audio_key`) to `dest`:
+    ///
+    /// - [`MetaDest::Overlay`]: layer the edits over the scanned values in the
+    ///   host-owned, reversible overlay (persisted to `.soul/metadata/`). The next
+    ///   [`views_by`](Self::views_by) reflects them with NO library rebuild; the
+    ///   audio files are untouched. The returned report never carries a per-track
+    ///   failure (one in-memory mutate + one atomic sidecar write).
+    /// - [`MetaDest::Embed`]: stamp the edits straight into the audio files via the
+    ///   verified [`EmbedWriter`] (keeping a `.bak` of each original), then rescan
+    ///   the affected source roots so the fresh on-disk tags replace the stale
+    ///   projection. Per-file rejections ride in [`WriteReport::failed`].
+    /// - [`MetaDest::Both`]: overlay first, then embed + rescan; the embed report
+    ///   is returned (it carries any per-file failures; the overlay half always
+    ///   succeeds).
+    ///
+    /// An `Err` means the batch could not be persisted at all (an I/O failure on
+    /// the overlay sidecar), not a per-track rejection.
+    pub fn apply_metadata_edits(
+        &self,
+        edits: &[TrackEdit],
+        dest: MetaDest,
+        keep_backup: bool,
+    ) -> std::io::Result<WriteReport> {
+        self.apply_metadata_edits_cancellable(
+            edits,
+            dest,
+            keep_backup,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// Like [`apply_metadata_edits`](Self::apply_metadata_edits) but `cancel` can
+    /// stop an in-flight embed batch between files (the overlay is a single atomic
+    /// write and ignores it). Files already embedded stay written; the report
+    /// counts them, and the next rescan picks them up.
+    pub fn apply_metadata_edits_cancellable(
+        &self,
+        edits: &[TrackEdit],
+        dest: MetaDest,
+        keep_backup: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<WriteReport> {
+        match dest {
+            MetaDest::Overlay => self.apply_overlay_edits(edits),
+            MetaDest::Embed => self.apply_embed_edits(edits, keep_backup, cancel),
+            MetaDest::Both => {
+                let overlay = self.apply_overlay_edits(edits)?;
+                let mut report = self.apply_embed_edits(edits, keep_backup, cancel)?;
+                // The overlay (reversible) applied every edit even when the embed half
+                // fails for some files (a remote track, a locked file): report the
+                // overlay's count so "N updated" reflects what the view now shows, and
+                // keep the embed failures so the files can be retried.
+                report.applied = overlay.applied;
+                Ok(report)
+            }
+        }
+    }
+
+    /// Apply `edits` to the host-owned overlay, persisting the sidecar (the overlay
+    /// owns its own atomic write). The next [`views_by`](Self::views_by) reflects
+    /// them straight away, no library rebuild. See
+    /// [`apply_metadata_edits`](Self::apply_metadata_edits).
+    fn apply_overlay_edits(&self, edits: &[TrackEdit]) -> std::io::Result<WriteReport> {
+        let mut overlay = self.inner.metadata.lock().expect("metadata mutex");
+        overlay.apply(edits)
+    }
+
+    /// Remove the ENTIRE reversible overlay, reverting every overridden track to its
+    /// scanned value, and rewrite the (now empty) sidecar. The next
+    /// [`views_by`](Self::views_by) reflects it with no library rebuild. Returns the
+    /// number of tracks that had overrides (`0` = nothing to remove). Does NOT touch
+    /// embedded tags (those live in the files, with their `.bak`).
+    pub fn clear_metadata_overlay(&self) -> std::io::Result<usize> {
+        self.inner.metadata.lock().expect("metadata mutex").clear()
+    }
+
+    /// Whether the reversible metadata overlay holds any overrides, so the UI can
+    /// offer "Remove overlay" only when there is one to remove.
+    #[must_use]
+    pub fn metadata_overlay_is_empty(&self) -> bool {
+        self.inner
+            .metadata
+            .lock()
+            .expect("metadata mutex")
+            .is_empty()
+    }
+
+    /// Stamp `edits` into their files via the verified [`EmbedWriter`], then rescan
+    /// the affected roots so the new embedded tags are re-read. See
+    /// [`apply_metadata_edits`](Self::apply_metadata_edits).
+    fn apply_embed_edits(
+        &self,
+        edits: &[TrackEdit],
+        keep_backup: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<WriteReport> {
+        // The edits arrive with EMPTY paths: the overlay keys purely on audio_key, so
+        // the app leaves `path` unset and the host resolves the real file here. Without
+        // this, every embed write failed `guard_target("")` and nothing was ever
+        // written. Resolve each edit's path from the catalog's audio_key->path map; a
+        // key with no local path (e.g. a remote track) keeps an empty path and is
+        // reported as failed by the writer rather than silently skipped.
+        let by_key: std::collections::HashMap<u64, PathBuf> = self
+            .library_audio_keys()
+            .into_iter()
+            .map(|(p, k)| (k, p))
+            .collect();
+        let resolved: Vec<TrackEdit> = edits
+            .iter()
+            .map(|e| TrackEdit {
+                audio_key: e.audio_key,
+                path: by_key.get(&e.audio_key).cloned().unwrap_or_default(),
+                fields: e.fields.clone(),
+            })
+            .collect();
+        // A destructive write to the user's files optionally keeps a `.bak` of each
+        // original (the write is otherwise irreversible, unlike the overlay); the
+        // caller chooses via the apply flow's keep-backup toggle. `cancel` stops the
+        // batch between files (those already written stay, undoable via their .bak).
+        let report = EmbedWriter {
+            make_backup: keep_backup,
+        }
+        .apply_cancellable(&resolved, cancel)?;
+        // Re-read the touched roots so the projection picks up the fresh on-disk
+        // tags; the overlay (if any) still layers over them, keyed by audio_key,
+        // which a metadata-only retag leaves unchanged.
+        let paths: Vec<PathBuf> = resolved.iter().map(|e| e.path.clone()).collect();
+        self.rescan_after_embed(&paths);
+        Ok(report)
+    }
+
+    /// Re-read the source roots the just-embedded `paths` live under so the fresh
+    /// on-disk tags replace the stale projection, reusing the scoped-rescan/watch
+    /// path (every unaffected root is reused from its cached bytes). Scoped to the
+    /// affected roots; a path under no configured source triggers nothing (there is
+    /// no source to refresh, and a bare full rescan with no configured sources would
+    /// wrongly publish an empty library). Respects an active
+    /// [`hold_rescans`](Self::hold_rescans) by deferring, exactly like the watcher.
+    fn rescan_after_embed(&self, paths: &[PathBuf]) {
+        let affected = affected_roots(paths, &self.enabled_reachable_roots());
+        if affected.is_empty() {
+            return;
+        }
+        if self.defer_watch_if_held(&affected) {
+            return;
+        }
+        if let Ok(report) = self.rescan_scoped(&affected) {
+            // Broadcast the refreshed library BEFORE any notice, matching the
+            // watcher's ordering, so the list already reflects the retag.
+            self.broadcast_watch(report.update);
+            self.emit_scan_events(report.scan_events);
+            self.emit_skips(report.skipped);
+        }
     }
 
     /// Swap in a remote-aware aggregate: like [`set_library`](Self::set_library)
@@ -5069,14 +5311,21 @@ mod tests {
     }
 
     /// Same-title albums in two folders get two identities; CD1/CD2 of one album
-    /// get one; an unresolvable id falls back to the title-only identity. (The
-    /// fixtures are untagged, so every track's album title is the empty one.)
+    /// get one; an unresolvable id falls back to the title-only identity.
+    ///
+    /// Path inference now fills a missing album title from the folder name (fill-
+    /// missing-only: a real tag would win), so these untagged fixtures no longer
+    /// carry the empty album title the original test pinned. To keep testing the
+    /// SAME-title case, the two editions are the same album folder name
+    /// (`Greatest Hits`) under two different parents: the folder path, not the
+    /// (now equal) inferred title, is what keeps their identities apart. The
+    /// `Box` disc folders still infer one album (`Box`) and fold to one identity.
     #[test]
     fn album_identities_tell_same_title_editions_apart_and_join_disc_folders() {
         let dir = tempfile::tempdir().expect("tempdir");
         for rel in [
-            "Hits A/01.wav",
-            "Hits B/01.wav",
+            "Edition One/Greatest Hits/01.wav",
+            "Edition Two/Greatest Hits/01.wav",
             "Box/CD1/01.wav",
             "Box/CD2/01.wav",
         ] {
@@ -5095,10 +5344,20 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("no track at {suffix}"))
         };
-        let (a, b) = (id_of("Hits A/01.wav"), id_of("Hits B/01.wav"));
+        // Both editions infer the SAME album title (`Greatest Hits`, from the
+        // shared album-folder name); `Box/CD1` and `Box/CD2` both infer `Box`.
+        let (a, b) = (
+            id_of("Edition One/Greatest Hits/01.wav"),
+            id_of("Edition Two/Greatest Hits/01.wav"),
+        );
         let (c1, c2) = (id_of("Box/CD1/01.wav"), id_of("Box/CD2/01.wav"));
-        let keys = h.album_identities(&[(a, ""), (b, ""), (c1, ""), (c2, "")]);
-        assert_ne!(keys[0], keys[1], "two editions, two identities");
+        let keys = h.album_identities(&[
+            (a, "Greatest Hits"),
+            (b, "Greatest Hits"),
+            (c1, "Box"),
+            (c2, "Box"),
+        ]);
+        assert_ne!(keys[0], keys[1], "two same-title editions, two identities");
         assert_eq!(keys[2], keys[3], "CD1 and CD2 are one album");
         assert!(keys.iter().all(|k| !is_unlocated_album_identity_key(k)));
         assert_eq!(
@@ -7204,6 +7463,307 @@ mod tests {
             h.views_by(BrowseAxis::ArtistAlbumTrack)[0].loudness,
             Some(test_loudness(-9.5)),
             "views_by() overlays loudness too"
+        );
+    }
+
+    /// Regression (CRITICAL): an Embed apply arrives with an EMPTY path (the app keys
+    /// edits on audio_key and leaves `path` unset), so the host MUST resolve the real
+    /// file from audio_key before writing. Without that resolution every embed write
+    /// failed `guard_target("")` and nothing was ever stamped into the files. A WAV
+    /// carries RIFF INFO tags, enough to prove the path resolved and the write landed.
+    #[test]
+    fn embed_apply_resolves_the_file_path_from_audio_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("t.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        let key = h.views_by(BrowseAxis::ArtistAlbumTrack)[0].audio_key;
+        assert_ne!(key, 0, "a real PCM track carries a stable audio key");
+
+        let report = h
+            .apply_metadata_edits(
+                &[TrackEdit {
+                    audio_key: key,
+                    path: PathBuf::new(), // empty, exactly as the app sends it
+                    fields: vec![(MetaField::Title, Some("Embedded Title".to_owned()))],
+                }],
+                MetaDest::Embed,
+                true,
+            )
+            .expect("the embed apply runs");
+        assert_eq!(
+            report.applied, 1,
+            "the host resolved the path from audio_key and the write landed: {:?}",
+            report.failed
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+
+    // ---- Metadata overlay: host-owned merge + apply_metadata_edits write path ----
+    //
+    // These assert the HOST-side overlay merge (relocated from the backend
+    // `Library::views_by` merge B2 built, which moved up to the host): an override
+    // applied via `apply_metadata_edits(Overlay)` shows up on `views_by`, persists
+    // to the sidecar, survives a reload, reverts on `None`, and is scoped by
+    // `audio_key`. The `OverlayStore`/`EmbedWriter` unit tests stay in the backend.
+
+    /// An artist override applied through [`PlayerHandle::apply_metadata_edits`] on
+    /// the host-owned overlay WINS over the scanned artist in `views_by`, groups by
+    /// the new name (its stale scanned entity key cleared), persists to the sidecar,
+    /// and survives a reload by a fresh handle over the same root. A WAV (real PCM)
+    /// gives the track a non-zero stable `audio_key` to key the override on.
+    #[test]
+    fn apply_metadata_edits_overlay_overrides_artist_persists_and_survives_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("Scanned Artist/Scanned Album")).unwrap();
+        std::fs::write(
+            root.join("Scanned Artist/Scanned Album/t.wav"),
+            wav(48_000, 48_000),
+        )
+        .unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root.clone(), true)]).unwrap();
+
+        let before = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(before.len(), 1);
+        let key = before[0].audio_key;
+        assert_ne!(
+            key, 0,
+            "a real PCM track carries a non-zero audio key on its view"
+        );
+        let scanned_artist = before[0].artist.clone();
+
+        let report = h
+            .apply_metadata_edits(
+                &[TrackEdit {
+                    audio_key: key,
+                    path: PathBuf::new(),
+                    fields: vec![(MetaField::Artist, Some("Overridden Artist".to_owned()))],
+                }],
+                MetaDest::Overlay,
+                true,
+            )
+            .expect("the overlay apply persists");
+        assert_eq!(report.applied, 1);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+        // views_by reflects the override with no library rebuild.
+        let after = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(
+            after[0].artist.as_deref(),
+            Some("Overridden Artist"),
+            "the host overlay override wins over the scanned artist"
+        );
+        assert_ne!(
+            scanned_artist.as_deref(),
+            after[0].artist.as_deref(),
+            "the displayed artist changed from the scanned value"
+        );
+        assert_eq!(
+            after[0].artist_entity_key, None,
+            "an overridden artist groups by name, not a stale scanned entity key"
+        );
+
+        // Persisted to the first root's `.soul/metadata/` sidecar.
+        assert!(
+            root.join(".soul")
+                .join("metadata")
+                .join("overrides.toml")
+                .exists(),
+            "the override persists to the sidecar"
+        );
+
+        // Survives a reload: a fresh handle over the same root loads it from disk.
+        let h2 = PlayerHandle::offline();
+        h2.set_sources(&[(root, true)]).unwrap();
+        let reloaded = h2.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(
+            reloaded[0].artist.as_deref(),
+            Some("Overridden Artist"),
+            "the override survives a reload from the sidecar (host-owned, persisted)"
+        );
+    }
+
+    /// Clearing a field's override with a `None` value reverts `views_by` to the
+    /// scanned value for that field.
+    #[test]
+    fn apply_metadata_edits_overlay_none_reverts_to_the_scanned_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("t.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        let before = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        let key = before[0].audio_key;
+        assert_ne!(key, 0, "content key");
+        let scanned_title = before[0].title.clone();
+
+        h.apply_metadata_edits(
+            &[TrackEdit {
+                audio_key: key,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Title, Some("A New Title".to_owned()))],
+            }],
+            MetaDest::Overlay,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            h.views_by(BrowseAxis::ArtistAlbumTrack)[0].title.as_deref(),
+            Some("A New Title"),
+        );
+
+        // A `None` value clears the override: the field reverts to the scanned one.
+        h.apply_metadata_edits(
+            &[TrackEdit {
+                audio_key: key,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Title, None)],
+            }],
+            MetaDest::Overlay,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            h.views_by(BrowseAxis::ArtistAlbumTrack)[0].title,
+            scanned_title,
+            "clearing the override reverts to the scanned title"
+        );
+    }
+
+    /// An override keyed by one track's `audio_key` changes only THAT track; a
+    /// second track (a different audio key) is untouched (stable-key correctness).
+    #[test]
+    fn apply_metadata_edits_overlay_is_scoped_to_its_audio_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        // Distinct lengths -> distinct content -> distinct audio keys.
+        std::fs::write(root.join("one.wav"), wav(48_000, 48_000)).unwrap();
+        std::fs::write(root.join("two.wav"), wav(48_000, 24_000)).unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+
+        let before = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(before.len(), 2);
+        // Identify the two views by their resolved audio keys (distinct, non-zero).
+        let one_key = before.iter().map(|v| v.audio_key).min().unwrap();
+        let two_key = before.iter().map(|v| v.audio_key).max().unwrap();
+        assert_ne!(one_key, 0);
+        assert_ne!(one_key, two_key, "the two tracks have distinct audio keys");
+        let two_artist_before = before
+            .iter()
+            .find(|v| v.audio_key == two_key)
+            .unwrap()
+            .artist
+            .clone();
+
+        h.apply_metadata_edits(
+            &[TrackEdit {
+                audio_key: one_key,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Artist, Some("Only One".to_owned()))],
+            }],
+            MetaDest::Overlay,
+            true,
+        )
+        .unwrap();
+
+        let views = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        let v_one = views.iter().find(|v| v.audio_key == one_key).unwrap();
+        let v_two = views.iter().find(|v| v.audio_key == two_key).unwrap();
+        assert_eq!(
+            v_one.artist.as_deref(),
+            Some("Only One"),
+            "the keyed track changed"
+        );
+        assert_eq!(
+            v_two.artist, two_artist_before,
+            "the other track, a different audio key, is untouched"
+        );
+    }
+
+    /// An overridden artist on an UNTAGGED, no-path-signal track becomes a real
+    /// `Some(..)` in the view: the overlay value is set directly, never routed
+    /// through the `Unknown Artist` -> `None` suppression the backend applies.
+    #[test]
+    fn apply_metadata_edits_overlay_overridden_artist_is_not_suppressed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("notags.wav"), wav(48_000, 48_000)).unwrap();
+
+        let h = PlayerHandle::offline();
+        h.set_sources(&[(root, true)]).unwrap();
+        let before = h.views_by(BrowseAxis::ArtistAlbumTrack);
+        let key = before[0].audio_key;
+        assert_ne!(key, 0, "content key");
+        assert_eq!(
+            before[0].artist, None,
+            "the untagged track's scanned artist is suppressed to None"
+        );
+
+        h.apply_metadata_edits(
+            &[TrackEdit {
+                audio_key: key,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Artist, Some("Carries Through".to_owned()))],
+            }],
+            MetaDest::Overlay,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            h.views_by(BrowseAxis::ArtistAlbumTrack)[0]
+                .artist
+                .as_deref(),
+            Some("Carries Through"),
+            "the override is a real string, not suppressed back to None"
+        );
+    }
+
+    /// [`MetaDest::Embed`] dispatches to the destructive [`EmbedWriter`]: the batch
+    /// runs and reports per-file outcomes (a missing file is a per-file failure,
+    /// keyed by `audio_key`), never a panic and never a batch error. With no
+    /// configured sources the post-embed rescan is a safe no-op (nothing to refresh,
+    /// and no library is wiped). The real file-tag round-trips live in the backend
+    /// `EmbedWriter` tests (which own the audio fixtures).
+    #[test]
+    fn apply_metadata_edits_embed_dispatches_to_the_embed_writer() {
+        let h = PlayerHandle::offline();
+        let missing = std::env::temp_dir().join(format!(
+            "sas_host_embed_missing_{}.flac",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+
+        let report = h
+            .apply_metadata_edits(
+                &[TrackEdit {
+                    audio_key: 0x1234,
+                    path: missing,
+                    fields: vec![(MetaField::Title, Some("X".to_owned()))],
+                }],
+                MetaDest::Embed,
+                true,
+            )
+            .expect("the embed batch runs (per-file outcomes ride in the report)");
+        assert_eq!(report.applied, 0, "a missing file cannot be embedded");
+        assert_eq!(
+            report.failed.len(),
+            1,
+            "the missing file is a per-file failure"
+        );
+        assert_eq!(report.failed[0].0, 0x1234, "failure is keyed by audio_key");
+        // The library (there is none configured) was not disturbed into emptiness.
+        assert!(
+            h.views().is_empty(),
+            "no spurious library publish from the embed rescan"
         );
     }
 

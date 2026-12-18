@@ -58,12 +58,27 @@ fn genre_names(t: &TrackView) -> Vec<String> {
         return names;
     }
     // Empty multi-genre list (the common single-genre case): fall back to the primary.
-    vec![
-        t.genre
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map_or_else(|| t!("library.unknown").to_string(), str::to_string),
-    ]
+    // A Fix-Tags edit collapses a multi-value genre to a single "; "-joined string and
+    // clears `t.genres`, so split the primary the same way `attribution` splits a combined
+    // artist: a "Rock; Pop" edit must still produce BOTH a Rock and a Pop page, not one
+    // combined bucket. A plain single genre ("Rock") has no ';' and is returned unchanged,
+    // so a single-genre library groups exactly as before.
+    match t.genre.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => {
+            let mut parts: Vec<String> = Vec::new();
+            for p in g.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|existing| existing == p) {
+                    parts.push(p.to_string());
+                }
+            }
+            if parts.is_empty() {
+                vec![t!("library.unknown").to_string()]
+            } else {
+                parts
+            }
+        }
+        None => vec![t!("library.unknown").to_string()],
+    }
 }
 
 /// Group the flat library by genre, preserving first-seen (library) order so the list
@@ -611,6 +626,37 @@ mod tests {
         assert!(
             genres.iter().any(|g| g.name == "Jazz" && g.ids == vec![0]),
             "a single-genre track is unaffected"
+        );
+    }
+
+    /// A Fix-Tags genre edit collapses to a single "; "-joined primary with an empty
+    /// `genres` list; the fallback must STILL split it so "Rock; Pop" reindexes into a
+    /// Rock page AND a Pop page (the genre analogue of the artist split), while a plain
+    /// single genre stays one page.
+    #[test]
+    fn a_split_combined_primary_genre_reindexes_into_a_page_per_genre() {
+        // genre = "Rock; Pop", genres list empty (the overlay-edited shape).
+        let lib = vec![tv(1, Some("Rock; Pop")), tv(2, Some("Jazz"))];
+        let genres = group_genres(&lib);
+        let rock = genres.iter().find(|g| g.name == "Rock");
+        let pop = genres.iter().find(|g| g.name == "Pop");
+        assert_eq!(
+            rock.map(|g| g.ids.as_slice()),
+            Some([1].as_slice()),
+            "the combined primary splits out a Rock page"
+        );
+        assert_eq!(
+            pop.map(|g| g.ids.as_slice()),
+            Some([1].as_slice()),
+            "and a Pop page"
+        );
+        assert!(
+            genres.iter().all(|g| g.name != "Rock; Pop"),
+            "no combined \"Rock; Pop\" bucket survives"
+        );
+        assert!(
+            genres.iter().any(|g| g.name == "Jazz" && g.ids == vec![2]),
+            "a plain single genre is untouched"
         );
     }
 

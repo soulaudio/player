@@ -320,6 +320,62 @@ fn toggle_settings(s: &mut State) {
     }
 }
 
+/// The Fix-Tags launcher that sits just right of the settings gear: a pencil
+/// icon that opens the Metadata Manager, with an inline count pill when tracks
+/// still need review (`State::needs_review_count`). The single ambient signal,
+/// replacing the old Library banner / toast / Settings-card indicators.
+fn metadata_button(s: &State, p: &Palette) -> El {
+    // While a scan is filling the library, the Manager works on partial rows and an
+    // apply would race the scan, so the launcher is disabled (dimmed, inert, no
+    // badge) with a tooltip explaining why.
+    let scanning = s.tracks_scan_in_flight();
+    let count = s.needs_review_count();
+    let tint = if scanning {
+        p.text_secondary.alpha(fx::DISABLED)
+    } else {
+        p.text_secondary
+    };
+    let mut inner = row()
+        .center_y()
+        .gap(space::XXS)
+        .child(icon(&icons::LIBRARY, 16.0).color(tint));
+    if count > 0 && !scanning {
+        // A small presence dot, no number: the badge just means "there's
+        // something to review"; the exact count lives in the Manager's summary.
+        inner = inner.child(
+            el().key("sidebar-metadata-badge")
+                .w(7.0)
+                .h(7.0)
+                .radius(radius::FULL)
+                .fill(p.accent),
+        );
+    }
+    let tip = if scanning {
+        t!("metadata.scanningDisabled").to_string()
+    } else {
+        t!("metadata.title").to_string()
+    };
+    let btn = el()
+        .key("sidebar-metadata")
+        .role("button")
+        .label(tip.clone())
+        .help(tip)
+        .padding(space::SNUG)
+        .radius(radius::MD)
+        .child(inner);
+    if scanning {
+        // Inert: no press handler (so a click can't open a partial Manager), not
+        // focusable, no pointer cursor - reads as "unavailable until the scan ends".
+        btn
+    } else {
+        btn.focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(fx::HOVER))
+            .press(p.fg.alpha(fx::PRESS))
+            .on_press(|s: &mut State| crate::open_metadata_manager(s))
+    }
+}
+
 /// The bottom footer (old app's `SettingsFooter`): a Settings gear on the left,
 /// the muted app version on the right, under a top border.
 fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
@@ -357,7 +413,8 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
                 gear.hover(p.fg.alpha(fx::HOVER))
                     .press(p.fg.alpha(fx::PRESS))
             }
-        });
+        })
+        .child(metadata_button(s, p));
     // The dev-only hardware device manager button, immediately next to the gear.
     // Hidden in shipped releases (see `crate::devices::enabled`) and when the
     // developer has hidden it via Settings → Appearance; the glyph tints primary
@@ -551,7 +608,7 @@ mod tests {
         assert_eq!(
             ids,
             vec!["home", "albums", "artists", "playlists", "genres", "tracks"],
-            "full nav order matches the original app"
+            "full nav order matches the original app (the Metadata Manager is a modal, not a nav tab)"
         );
     }
 

@@ -522,7 +522,7 @@ pub fn index_is_current(blob: &IndexBlob) -> bool {
 /// reader), so production code cannot name that crate. Kept in sync by the
 /// `index_format_version_constant_matches_core` test below, which does have
 /// the dev-dependency and fails if a core format bump forgets to update this.
-pub const INDEX_FORMAT_VERSION: u16 = 9;
+pub const INDEX_FORMAT_VERSION: u16 = 12;
 
 /// The `format_version` in `blob`'s `.soulidx` header (another version reads as
 /// an empty catalog), `None` when it has no readable header at all.
@@ -566,9 +566,8 @@ impl Library {
     /// Scan + bake a single watched folder, read back through the shared index,
     /// the `N = 1` case of [`scan_many`](Library::scan_many).
     pub fn scan(root: &Path) -> anyhow::Result<Library> {
-        Ok(Library {
-            inner: Arc::new(soul_audio_library::Library::scan(root)?),
-        })
+        let inner = Arc::new(soul_audio_library::Library::scan(root)?);
+        Ok(Library { inner })
     }
 
     /// Scan + bake each watched folder (folder-isolation, tag reading, every
@@ -578,9 +577,8 @@ impl Library {
     /// symlink cycles terminate, only an unreadable root errors) is the
     /// importer's. Errors if any root fails to scan.
     pub fn scan_many(roots: &[PathBuf]) -> anyhow::Result<Library> {
-        Ok(Library {
-            inner: Arc::new(soul_audio_library::Library::scan_many(roots)?),
-        })
+        let inner = Arc::new(soul_audio_library::Library::scan_many(roots)?);
+        Ok(Library { inner })
     }
 
     /// Scan + bake each watched folder **incrementally**: unchanged files are
@@ -624,10 +622,9 @@ impl Library {
             progress,
             &loud,
         )?;
+        let inner = Arc::new(b.library);
         Ok(IncrementalBuild {
-            library: Library {
-                inner: Arc::new(b.library),
-            },
+            library: Library { inner },
             caches: b.caches,
             removed: b.removed,
             skipped: b.skipped,
@@ -644,9 +641,8 @@ impl Library {
     /// changed and reuse the rest. `roots.len()` must equal `bytes.len()`.
     #[must_use]
     pub fn from_source_bytes(roots: &[PathBuf], bytes: Vec<IndexBlob>) -> Library {
-        Library {
-            inner: Arc::new(soul_audio_library::Library::from_source_bytes(roots, bytes)),
-        }
+        let inner = Arc::new(soul_audio_library::Library::from_source_bytes(roots, bytes));
+        Library { inner }
     }
 
     /// Number of tracks across all sources.
@@ -1203,7 +1199,7 @@ impl Library {
                 let track_artists =
                     credit_list(cat, cat.track_artist_count(id), |i| cat.track_artist(id, i));
                 let track_genres = genre_list(cat, id);
-                out.push(TrackView {
+                let view = TrackView {
                     id,
                     title: resolve(cat, t.title),
                     artist,
@@ -1236,7 +1232,20 @@ impl Library {
                     album_artists: meta.album_artists.clone(),
                     genres: track_genres,
                     compilation: meta.compilation,
-                });
+                    inferred: t.provenance,
+                    confidence: t.confidence,
+                    // Per-track composer / comment (.soulidx v12); an empty heap
+                    // string (untagged, or an older index) maps to None.
+                    composer: resolve(cat, t.composer).filter(|s| !s.is_empty()),
+                    comment: resolve(cat, t.comment).filter(|s| !s.is_empty()),
+                    // The track's STABLE content key, carried on the view so the UI
+                    // can address a metadata edit by it and the host's overlay merge
+                    // (`PlayerHandle::views_by`) joins overrides by it. `0` when the
+                    // track has no content key (an ephemeral source). Same catalog
+                    // call the host-side overlay merge used to live on here.
+                    audio_key: cat.audio_key(id).map_or(0, |k| k.0),
+                };
+                out.push(view);
             }
             out
         })
@@ -2035,13 +2044,20 @@ mod tests {
         std::fs::write(root.join("notes.txt"), b"not audio").unwrap();
 
         let lib = Library::scan(&root).unwrap();
-        // Sorted walk: a.wav, b.wav, sub/c.wav, .txt skipped.
+        // The walk finds exactly the 3 audio files, skipping notes.txt.
         assert_eq!(lib.len(), 3);
         let v = lib.views();
+        // ArtistAlbumTrack order: all three are untagged, but `sub/c.wav`'s
+        // parent folder is now a path-inferred ALBUM ("sub", a real string,
+        // not the "Unknown Album" sentinel), which sorts before the
+        // root-level files (no parent folder to infer an album from); a.wav
+        // and b.wav then tie-break by their (inferred-from-stem) title.
         assert_eq!(v[0].id, 0);
-        assert!(lib.path_of(0).unwrap().ends_with("a.wav"));
+        assert!(lib.path_of(0).unwrap().ends_with("c.wav"));
+        assert_eq!(v[1].id, 1);
+        assert!(lib.path_of(1).unwrap().ends_with("a.wav"));
         assert_eq!(v[2].id, 2);
-        assert!(lib.path_of(2).unwrap().ends_with("c.wav"));
+        assert!(lib.path_of(2).unwrap().ends_with("b.wav"));
         assert_eq!(lib.path_of(9), None);
     }
 
@@ -2714,6 +2730,136 @@ mod tests {
         // contiguous: Ambient, then both Rock tracks, then Unknown Genre.
         let genres: Vec<&str> = v.iter().map(|t| t.genre.as_deref().unwrap()).collect();
         assert_eq!(genres, vec!["Ambient", "Rock", "Rock", "Unknown Genre"]);
+    }
+
+    /// `views_by` surfaces `TrackRec::provenance` as `TrackView::inferred`, and
+    /// an inferred artist/album is a REAL string (the importer's best path
+    /// guess), not the "Unknown ..." sentinel, so `real_name` must not suppress
+    /// it. No ARTIST/ALBUM tag at all: the lone parent folder "Discovery" (no
+    /// grandparent artist folder, so no ALBUM_ARTIST is inferred) becomes the
+    /// inferred album, and the "Artist - Title" file stem splits out the
+    /// inferred artist. A real TITLE tag suppresses the TITLE provenance bit,
+    /// so the only bits left are ARTIST and ALBUM.
+    #[test]
+    fn views_by_sets_inferred_bitmask_for_path_inferred_artist_and_album() {
+        let root = tmpdir("inferred_artist_album");
+        std::fs::create_dir_all(root.join("Discovery")).unwrap();
+        std::fs::write(
+            root.join("Discovery/Daft Punk - Harder Better.flac"),
+            flac_with_comments(&["TITLE=Harder Better"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        // The shared field-bit layout (`types::field_bits`), mirroring
+        // `soul_audio_catalog::TrackRec::provenance`.
+        use crate::types::field_bits;
+        assert_eq!(
+            v.inferred,
+            field_bits::ARTIST | field_bits::ALBUM,
+            "only ARTIST and ALBUM were inferred from the path"
+        );
+        assert_eq!(
+            v.artist.as_deref(),
+            Some("Daft Punk"),
+            "the inferred artist is a real string, not suppressed by real_name"
+        );
+        assert_eq!(
+            v.album.as_deref(),
+            Some("Discovery"),
+            "the inferred album is a real string, not suppressed by real_name"
+        );
+    }
+
+    /// `views_by` surfaces `TrackRec::confidence` as `TrackView::confidence`,
+    /// packed 2 bits per field at the same field-bit positions as `inferred`.
+    /// Same fixture as the inferred-bitmask test above: the per-file-stem
+    /// ARTIST split has nothing to corroborate it, so it lands at High
+    /// confidence; the lone album folder has no artist folder beneath it and
+    /// no year to anchor it, so ALBUM lands at Low confidence.
+    #[test]
+    fn views_by_sets_confidence_bits_for_path_inferred_artist_and_album() {
+        let root = tmpdir("confidence_artist_album");
+        std::fs::create_dir_all(root.join("Discovery")).unwrap();
+        std::fs::write(
+            root.join("Discovery/Daft Punk - Harder Better.flac"),
+            flac_with_comments(&["TITLE=Harder Better"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        // `soul_audio_catalog::TrackRec::confidence` bit layout: 2 bits per
+        // field, shifted by the field's shared `field_bits` position
+        // (ARTIST = 1 << 1 -> shift 2, ALBUM = 1 << 2 -> shift 4).
+        use crate::types::field_bits;
+        let artist_shift = 2 * field_bits::ARTIST.trailing_zeros();
+        let album_shift = 2 * field_bits::ALBUM.trailing_zeros();
+        const HIGH: u16 = 3;
+        const LOW: u16 = 1;
+        assert_eq!(
+            u32::from(v.confidence),
+            (u32::from(HIGH) << artist_shift) | (u32::from(LOW) << album_shift),
+            "ARTIST is High confidence (split from the file stem), \
+             ALBUM is Low confidence (no artist folder or year to anchor it)"
+        );
+    }
+
+    /// A fully tagged track takes every Tier-1 field from its tags, so no
+    /// field is inferred from the path: `TrackView::inferred` is `0`.
+    #[test]
+    fn views_by_fully_tagged_track_has_zero_inferred_bitmask() {
+        let root = tmpdir("inferred_zero_tagged");
+        std::fs::write(
+            root.join("a.flac"),
+            flac_with_comments(&["TITLE=Song", "ARTIST=Band", "ALBUM=Record"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        assert_eq!(v.inferred, 0, "every field came from a tag");
+        assert_eq!(v.artist.as_deref(), Some("Band"));
+        assert_eq!(v.album.as_deref(), Some("Record"));
+    }
+
+    /// A track with no tags AND no path signal to infer from (no parent
+    /// folders, a bare file-name stem) keeps the importer's "Unknown Artist"
+    /// sentinel: `real_name` still suppresses it to `None`, and NOTHING was
+    /// inferred, so `TrackView::inferred` is `0` (distinct from the previous
+    /// test's "path gave a real inferred value" case).
+    #[test]
+    fn views_by_untagged_track_with_no_path_signal_suppresses_artist_with_zero_inferred() {
+        let root = tmpdir("inferred_zero_untagged");
+        std::fs::write(
+            root.join("notags.flac"),
+            flac_with_comments(&["TITLE=NoTags"]),
+        )
+        .unwrap();
+
+        let lib = Library::scan(&root).unwrap();
+        let views = lib.views_by(BrowseAxis::ArtistAlbumTrack);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+
+        assert_eq!(
+            v.inferred, 0,
+            "no field was inferred: there is no path signal to infer from"
+        );
+        assert_eq!(
+            v.artist, None,
+            "the importer's Unknown Artist sentinel is still suppressed to None"
+        );
     }
 
     /// `format_label` maps a resolved file name's extension to the uppercase

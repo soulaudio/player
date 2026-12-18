@@ -532,6 +532,38 @@ pub struct ArtistCredit {
     pub entity_key: Arc<str>,
 }
 
+/// The field-bit positions shared by [`TrackView::inferred`] (a bit SET means the
+/// field was inferred from the path, not a tag) and [`TrackView::confidence`]
+/// (whose 2-bit-per-field slot for a field sits at `2 * field.trailing_zeros()`).
+/// Mirrors `soul_audio_catalog::TrackRec::provenance`'s layout, and the write seam
+/// keys its [`MetaField`](crate::metadata::MetaField)s on the same order. Defined
+/// ONCE here so the backend projection, the host overlay merge, and the app badge
+/// all read a single source of truth rather than re-declaring the magic bits.
+pub mod field_bits {
+    /// The track TITLE field bit.
+    pub const TITLE: u16 = 1 << 0;
+    /// The track ARTIST field bit.
+    pub const ARTIST: u16 = 1 << 1;
+    /// The ALBUM field bit.
+    pub const ALBUM: u16 = 1 << 2;
+    /// The ALBUM ARTIST field bit.
+    pub const ALBUM_ARTIST: u16 = 1 << 3;
+    /// The YEAR field bit.
+    pub const YEAR: u16 = 1 << 4;
+    /// The TRACK-number field bit.
+    pub const TRACK: u16 = 1 << 5;
+    /// The DISC-number field bit.
+    pub const DISC: u16 = 1 << 6;
+    /// The GENRE field bit.
+    pub const GENRE: u16 = 1 << 7;
+    /// The COMPOSER field bit. Composer is never path-inferred (like genre), so
+    /// this bit is never set in `TrackView::inferred`; it exists only so an
+    /// applied composer override has a provenance bit to clear.
+    pub const COMPOSER: u16 = 1 << 8;
+    /// The COMMENT field bit (never path-inferred, see [`COMPOSER`]).
+    pub const COMMENT: u16 = 1 << 9;
+}
+
 /// A library track as sent to the UI (no path, no cover bytes).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackView {
@@ -659,6 +691,46 @@ pub struct TrackView {
     /// (the compilation flag, or album-artist "Various Artists").
     #[serde(default)]
     pub compilation: bool,
+    /// Per-track inference provenance: a bitmask of which Tier-1 fields were
+    /// filled from the file's path rather than read from a tag (mirrors
+    /// `soul_audio_catalog::TrackRec::provenance`): `TITLE = 1 << 0`,
+    /// `ARTIST = 1 << 1`, `ALBUM = 1 << 2`, `ALBUM_ARTIST = 1 << 3`,
+    /// `YEAR = 1 << 4`, `TRACK = 1 << 5`, `DISC = 1 << 6`. `0` means every
+    /// field came from a tag. An inferred artist/album is a real string (the
+    /// importer's best guess, e.g. a folder name), not the `"Unknown …"`
+    /// sentinel, so `Library::views_by`'s sentinel-to-`None` mapping does not
+    /// suppress it; the UI can use this bitmask to badge a field as inferred.
+    #[serde(default)]
+    pub inferred: u16,
+    /// How confident each inferred field is, packed 2 bits per field
+    /// (None=0, Low=1, Med=2, High=3), keyed by the same field bits as
+    /// [`inferred`](Self::inferred) (mirrors
+    /// `soul_audio_catalog::TrackRec::confidence`): `TITLE = 1 << 0`,
+    /// `ARTIST = 1 << 1`, `ALBUM = 1 << 2`, `ALBUM_ARTIST = 1 << 3`,
+    /// `YEAR = 1 << 4`, `TRACK = 1 << 5`, `DISC = 1 << 6`. A field's
+    /// confidence is meaningful only where its `inferred` bit is set. `0`
+    /// when the source stores no confidence (an untagged library, or an
+    /// index baked before the optional `TRACK_CONFIDENCE` section existed).
+    #[serde(default)]
+    pub confidence: u16,
+    /// The track's STABLE content key (`Catalog::audio_key`), surviving a rescan
+    /// that renumbers [`id`](Self::id) and a move / metadata-only retag that keeps
+    /// the audio bytes. `0` when the track has no content key (an ephemeral source,
+    /// or a format whose bytes can't be keyed). Filled by `Library::views_by`. The
+    /// UI keys a metadata [`TrackEdit`](crate::metadata::TrackEdit) on it, and the
+    /// host's overlay merge (`PlayerHandle::views_by`) joins overrides by it.
+    #[serde(default)]
+    pub audio_key: u64,
+    /// The track's composer tag (multi-value joined with `"; "`), or `None` when
+    /// untagged. Kept an owned `String` like `title` (no interning: composers are
+    /// mid-cardinality and only the Metadata Manager reads them). `None` on an
+    /// index baked before the `.soulidx` v12 `TRACK_COMPOSER` section existed.
+    #[serde(default)]
+    pub composer: Option<String>,
+    /// The track's free-text comment tag, or `None` when untagged. `None` on an
+    /// index baked before the v12 `TRACK_COMMENT` section existed.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 /// The sample range a cue-sheet virtual track plays within its shared image file.

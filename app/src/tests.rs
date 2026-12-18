@@ -291,6 +291,259 @@ fn clicking_an_album_card_artist_opens_that_artist() {
     assert_eq!(rt.state.open_artist.as_deref(), Some("Zephyr Quartet"));
 }
 
+/// e2e: a track whose artist is a combined "A; B" with no credit list (what an
+/// overlay override that SPLIT a weirdly-combined artist produces) renders a
+/// SEPARATE card per artist in the Artists grid - the split is visible in the UI,
+/// not one combined "A; B" card.
+#[test]
+fn a_split_artist_renders_a_card_per_artist_in_the_grid() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Song");
+    t.artist = Some("Artist A; Artist B".into());
+    t.artists = Vec::new(); // no credit list -> the single-field split path
+    s.library = vec![t];
+    // Pin the credit view (the default is read from the user's config, which a test
+    // must not depend on): AllCredits groups by the track artist, where the split
+    // lives.
+    s.artist_credit_view = config::ArtistCreditView::AllCredits;
+    s.route = Route::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.presented("artist-0").is_some(),
+        "the first split artist has a card"
+    );
+    assert!(
+        rt.presented("artist-1").is_some(),
+        "the SECOND split artist has its own card too (not one combined bucket)"
+    );
+    // The grouping that drives the grid holds both names, split out of "A; B".
+    let names: Vec<String> = rt
+        .state
+        .grouped_artists()
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    assert_eq!(names.len(), 2, "exactly two artists: {names:?}");
+    assert!(
+        names.contains(&"Artist A".to_string()) && names.contains(&"Artist B".to_string()),
+        "both split artists are present: {names:?}"
+    );
+}
+
+/// e2e: navigating from a split-out artist's card opens THAT artist's detail page
+/// (open_artist is the single name, not the combined "A; B" string) - the split
+/// artist is a real, navigable page.
+#[test]
+fn navigating_to_a_split_artist_opens_its_own_page() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Song");
+    t.artist = Some("Artist A; Artist B".into());
+    t.artists = Vec::new();
+    s.library = vec![t];
+    // Pin the credit view (the default is read from the user's config, which a test
+    // must not depend on): AllCredits groups by the track artist, where the split
+    // lives.
+    s.artist_credit_view = config::ArtistCreditView::AllCredits;
+    s.route = Route::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    // Find the split-out "Artist B" card by its grouping slot (robust to grid
+    // ordering) and click its caption (the title row navigates; the cover carries
+    // the hover-play affordance).
+    let idx = rt
+        .state
+        .grouped_artists()
+        .iter()
+        .position(|a| a.name == "Artist B")
+        .expect("Artist B is one of the split artists");
+    let (r, _) = rt
+        .presented(&format!("artist-{idx}"))
+        .expect("the Artist B card renders");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] - 8.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Artist,
+        "clicking opens an artist page"
+    );
+    assert_eq!(
+        rt.state.open_artist.as_deref(),
+        Some("Artist B"),
+        "it opens the split-out artist, NOT the combined \"Artist A; Artist B\" string"
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.presented("artist-detail").is_some(),
+        "the artist detail page renders for the split-out artist"
+    );
+}
+
+/// e2e: a track whose genre is a combined "Rock; Pop" with no multi-genre list (what a
+/// Fix-Tags genre edit produces) renders a SEPARATE tile per genre in the Genres grid -
+/// the same split the Artists view does, now verified through the Genres UI.
+#[test]
+fn a_split_genre_renders_a_tile_per_genre_in_the_grid() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let t = genre_track(1, "Rock; Pop"); // single `genre` field, empty `genres` list
+    s.library = vec![t];
+    s.route = Route::Genres;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.presented("genre-tile-0").is_some(),
+        "the first split genre has a tile"
+    );
+    assert!(
+        rt.presented("genre-tile-1").is_some(),
+        "the SECOND split genre has its own tile too (not one combined bucket)"
+    );
+    let names: Vec<String> = rt
+        .state
+        .grouped_genres()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    assert_eq!(names.len(), 2, "exactly two genres: {names:?}");
+    assert!(
+        names.contains(&"Rock".to_string()) && names.contains(&"Pop".to_string()),
+        "both split genres are present: {names:?}"
+    );
+}
+
+/// e2e: navigating from a split-out genre's tile opens THAT genre's detail page
+/// (open_genre is the single name, not the combined "Rock; Pop" string).
+#[test]
+fn navigating_to_a_split_genre_opens_its_own_page() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let t = genre_track(1, "Rock; Pop");
+    s.library = vec![t];
+    s.route = Route::Genres;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    let idx = rt
+        .state
+        .grouped_genres()
+        .iter()
+        .position(|g| g.name == "Pop")
+        .expect("Pop is one of the split genres");
+    let (r, _) = rt
+        .presented(&format!("genre-tile-{idx}"))
+        .expect("the Pop genre tile renders");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Genre,
+        "clicking opens a genre page"
+    );
+    assert_eq!(
+        rt.state.open_genre.as_deref(),
+        Some("Pop"),
+        "it opens the split-out genre, NOT the combined \"Rock; Pop\" string"
+    );
+}
+
+/// metadata_remote_only drives the embed-destination gating: true only when EVERY
+/// track is remote (no local file to embed into), false for empty / local / mixed.
+#[test]
+fn metadata_remote_only_detects_a_remote_only_library() {
+    let mut s = State::new(PlayerHandle::offline());
+    assert!(
+        !metadata_remote_only(&s),
+        "an empty library is not remote-only"
+    );
+
+    let local = album_track(1, "Local");
+    let mut remote = album_track(2, "Remote");
+    remote.remote_source = Some("https://srv".into());
+
+    s.library = vec![local, remote.clone()];
+    assert!(
+        !metadata_remote_only(&s),
+        "a mixed library has a local file to embed"
+    );
+
+    s.library = vec![remote];
+    assert!(
+        metadata_remote_only(&s),
+        "an all-remote library is remote-only"
+    );
+}
+
+/// e2e: the split fallback also holds for the Main (album-artists) credit view - a
+/// combined album_artist "Band X; Band Y" with no album-artist credit list renders a
+/// SEPARATE card per album-artist, same as the track-artist split.
+#[test]
+fn a_split_album_artist_renders_per_artist_in_main_view() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Song");
+    t.album_artist = Some("Band X; Band Y".into());
+    // The album-artist credit list (album_artists) is empty by default, so Main falls
+    // back to the single album_artist field and splits it.
+    s.library = vec![t];
+    s.artist_credit_view = config::ArtistCreditView::Main;
+    s.route = Route::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.presented("artist-0").is_some(),
+        "the first split album-artist has a card"
+    );
+    assert!(
+        rt.presented("artist-1").is_some(),
+        "the SECOND split album-artist has its own card too"
+    );
+    let names: Vec<String> = rt
+        .state
+        .grouped_artists()
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    assert_eq!(names.len(), 2, "exactly two album-artists: {names:?}");
+    assert!(
+        names.contains(&"Band X".to_string()) && names.contains(&"Band Y".to_string()),
+        "both split album-artists are present: {names:?}"
+    );
+}
+
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]
@@ -1389,6 +1642,76 @@ fn scan_progress_shows_the_titlebar_activity_widget() {
     assert!(
         rt.find("titlebar-scan-count").is_some(),
         "done/total count present"
+    );
+}
+
+/// During discovery the total is still unknown (0): a determinate bar would read
+/// as stuck-empty and the count would print a confusing "0 / 0". Show neither -
+/// just the breathing working icon - until there is a real fraction.
+#[test]
+fn a_scan_with_an_unknown_total_shows_no_determinate_bar_or_zero_count() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut s = State::new(PlayerHandle::offline());
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Discovering,
+        done: 0,
+        total: 0,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), env);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(
+        rt.find("titlebar-scan-icon").is_some(),
+        "the working icon still shows while discovering"
+    );
+    assert!(
+        rt.find("titlebar-scan-bar").is_none(),
+        "no determinate bar before the total is known"
+    );
+    assert!(
+        rt.find("titlebar-scan-count").is_none(),
+        "no confusing '0 / 0' count"
+    );
+}
+
+/// The "needs review" badge is held at 0 while a scan is in flight: the partial,
+/// not-yet-resolved library would otherwise flash a wrong count. It reappears once
+/// the scan settles.
+#[test]
+fn the_needs_review_count_is_held_while_a_scan_runs() {
+    use soul_player_host::{TrackView, field_bits};
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![TrackView {
+        audio_key: 1,
+        title: Some("T".into()),
+        artist: Some("A".into()),
+        album: Some("Al".into()),
+        inferred: field_bits::TITLE,
+        ..Default::default()
+    }];
+    assert_eq!(
+        s.needs_review_count(),
+        1,
+        "settled: the inferred track counts"
+    );
+    s.scan_progress = Some(ScanProgress {
+        phase: soul_player_host::ScanPhase::Extracting,
+        done: 1,
+        total: 10,
+    });
+    assert_eq!(
+        s.needs_review_count(),
+        0,
+        "held at 0 while the library is still filling"
+    );
+    s.scan_progress = None;
+    assert_eq!(
+        s.needs_review_count(),
+        1,
+        "counts again once the scan settles"
     );
 }
 
@@ -2519,6 +2842,152 @@ fn app_layout_contains_itself_in_every_locale() {
         failures.is_empty(),
         "{} app layout overflow(s) across locales:\n{}",
         failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The Fix Tags modal must not overflow horizontally in ANY locale, at a wide
+/// desktop width and a narrow (mobile) one. German (the longest-label locale)
+/// clipped the "Clear" bulk button off the modal's right edge at narrow widths
+/// until the toolbar buttons were flattened to wrap individually; the desktop
+/// The "fill empty only" apply policy drops, from each edit, any field the
+/// track already has a non-blank value for, so a bulk set never overwrites an
+/// existing tag; a field the track lacks is kept, and an edit left with no
+/// fields is removed.
+#[test]
+fn fill_only_keeps_edits_only_for_empty_fields() {
+    use soul_player_host::{MetaField, TrackEdit, TrackView};
+    let lib = vec![TrackView {
+        audio_key: 5,
+        title: Some("Existing Title".into()),
+        album: None,
+        ..Default::default()
+    }];
+    let edits = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![
+            (MetaField::Title, Some("New Title".into())),
+            (MetaField::Album, Some("New Album".into())),
+        ],
+    }];
+    let filtered = crate::filter_fill_only(edits, &lib);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].fields.len(),
+        1,
+        "only the empty-field edit survives"
+    );
+    assert_eq!(filtered[0].fields[0].0, MetaField::Album);
+
+    // An edit whose every field is already filled drops out entirely.
+    let all_filled = vec![TrackEdit {
+        audio_key: 5,
+        path: std::path::PathBuf::new(),
+        fields: vec![(MetaField::Title, Some("x".into()))],
+    }];
+    assert!(crate::filter_fill_only(all_filled, &lib).is_empty());
+}
+
+/// `app_layout_contains_itself_in_every_locale` sweep never caught it because
+/// the buttons fit at 900px+. Guards that regression across every locale.
+#[test]
+fn metadata_modal_fits_in_every_locale() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let viewports = [(1100.0_f32, 760.0_f32), (440.0, 820.0)];
+    type NamedScene = (&'static str, fn(&mut State));
+    let scenes: [NamedScene; 2] = [("review", scene_metadata), ("all", scene_metadata_all)];
+    let mut failures = Vec::new();
+    for &viewport in &viewports {
+        for &loc in LOCALES {
+            for (name, scene) in scenes {
+                let mut s = populated_state();
+                scene(&mut s);
+                // In All-tracks, also exercise a cell mid-edit (the inline text
+                // input) so its box is measured for overflow, not just the labels.
+                if name == "all"
+                    && let Some(key) = s.library.first().map(|t| t.audio_key)
+                {
+                    crate::views::metadata::begin_meta_edit(
+                        &mut s,
+                        key,
+                        crate::metadata_manager::UiField::Album,
+                        "Editing",
+                    );
+                    // A ticked track raises the bulk bar, so it is measured too.
+                    s.metadata_mgr.toggle_selected(key);
+                }
+                apply_locale(loc);
+                let mut rt = Runtime::new(s, view, viewport, env);
+                rt.frame(0.0);
+                for bad in horizontal_overflows(&rt, viewport.0) {
+                    failures.push(format!("[{name}/{loc}@{}] {bad}", viewport.0));
+                }
+            }
+        }
+    }
+    apply_locale("en");
+    assert!(
+        failures.is_empty(),
+        "{} Fix Tags overflow(s) across locales:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The modal card must fit SHORT / NARROW windows: the measured-chrome body
+/// sizing shrinks the body so the fixed header + footer are never clipped off
+/// the top or bottom. A regression guard for the body-cap vertical overflow.
+#[test]
+fn metadata_modal_card_fits_short_windows() {
+    let _locale = config::use_test_locale("en");
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    // Realistic short / narrow windows (a desktop window this short is already
+    // cramped; below this the fixed chrome alone fills the window).
+    let viewports = [
+        (1100.0_f32, 440.0_f32),
+        (380.0, 580.0),
+        (900.0, 500.0),
+        (700.0, 520.0),
+    ];
+    let mut failures = Vec::new();
+    for &(w, h) in &viewports {
+        let mut s = populated_state();
+        scene_metadata_all(&mut s);
+        let mut rt = Runtime::new(s, view, (w, h), env);
+        // Two frames so the measured-chrome body sizing (which reads the prior
+        // frame's layout) converges before we measure the card.
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("metadata-modal-card"));
+        let Some(card) = card else {
+            failures.push(format!("{w}x{h}: no modal card rendered"));
+            continue;
+        };
+        let [_, y, _, ch] = card.rect;
+        if y < -1.0 {
+            failures.push(format!("{w}x{h}: card top clipped (y={y:.0})"));
+        }
+        if y + ch > h + 1.0 {
+            failures.push(format!(
+                "{w}x{h}: card overflows window bottom (y+h={:.0} > {h:.0})",
+                y + ch
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "modal card does not fit short windows:\n{}",
         failures.join("\n")
     );
 }
@@ -10851,9 +11320,9 @@ fn toggling_strategy_persists() {
     let mut s = settings_state(&[], &[]);
     s.settings_tab = SettingsTab::MusicData;
     // Tall enough that the Copy/Move row (below the Multi-disc albums picker,
-    // itself below the new Listening History card) is inside the viewport, a
-    // click only lands on a visible control.
-    let mut rt = Runtime::new(s, view, (1100.0, 1300.0), env);
+    // the Listening History card, and the Metadata card) is inside the viewport,
+    // so a click only lands on a visible control.
+    let mut rt = Runtime::new(s, view, (1100.0, 1800.0), env);
     rt.frame(0.0);
     click_key(&mut rt, "managed-move");
     assert_eq!(
@@ -21498,6 +21967,7 @@ const A11Y_SURFACES: &[(&str, fn(&mut State))] = &[
     ("artists", scene_artists),
     ("artist-detail", scene_artist_detail),
     ("genres", scene_genres),
+    ("metadata", scene_metadata),
     ("queue", scene_queue),
     ("collapsed", scene_collapsed),
     ("mobile-content", scene_mobile_content),
@@ -21586,6 +22056,187 @@ fn all_actionable_controls_are_labelled() {
         violations.len(),
         violations.join("\n")
     );
+}
+
+/// `finish_apply` with a successful report records it for the in-view result
+/// panel, clears the in-flight flag, and raises the "applied" toast notice; a
+/// hard error clears the report and leaves a failure notice.
+#[test]
+fn finish_apply_records_the_report_and_clears_the_busy_flag() {
+    use crate::metadata_manager::ApplyNotice;
+
+    let mut s = State::new(PlayerHandle::offline());
+    s.metadata_mgr.applying = true; // a batch was "in flight"
+    let report = WriteReport {
+        applied: 2,
+        failed: vec![(7, "locked".to_string())],
+    };
+    finish_apply(&mut s, Ok(report), &[]);
+    assert!(!s.metadata_mgr.applying, "the busy flag is cleared");
+    let stored = s
+        .metadata_mgr
+        .last_report
+        .as_ref()
+        .expect("the report is stored for the result panel");
+    assert_eq!(stored.applied, 2);
+    assert_eq!(stored.failed.len(), 1);
+    assert_eq!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Applied {
+            applied: 2,
+            failed: 1
+        }),
+    );
+
+    // A hard error clears the report and leaves a failure notice.
+    s.metadata_mgr.applying = true;
+    finish_apply(&mut s, Err(std::io::Error::other("disk full")), &[]);
+    assert!(!s.metadata_mgr.applying);
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "an error leaves no report"
+    );
+    assert!(matches!(
+        s.metadata_mgr.apply_notice,
+        Some(ApplyNotice::Failed(_))
+    ));
+}
+
+/// A partial failure (or a mid-batch cancel) must NOT wipe pending manual edits: the
+/// report exposes failed keys but not applied keys, so every edit is kept for a retry
+/// rather than silently lost. A fully-clean, non-cancelled report clears them as before.
+#[test]
+fn finish_apply_keeps_edits_on_failure_or_cancel_and_clears_on_clean_success() {
+    use crate::metadata_manager::UiField;
+    let mut s = State::new(PlayerHandle::offline());
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Edited".into());
+
+    // A report with a failed track: the pending edit survives for a retry.
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![(2, "locked".to_string())],
+        }),
+        &[(1, UiField::Title)],
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        Some("Edited"),
+        "a partial failure keeps the pending edits"
+    );
+
+    // A fully-clean, non-cancelled report clears them.
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![],
+        }),
+        &[(1, UiField::Title)],
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        None,
+        "a fully-applied batch clears the pending edits"
+    );
+
+    // A cancelled batch (cancel flag set) keeps edits even with no failures.
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Edited2".into());
+    s.metadata_cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 0,
+            failed: vec![],
+        }),
+        &[(1, UiField::Title)],
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        Some("Edited2"),
+        "a cancelled batch keeps edits (the unwritten tracks are not lost)"
+    );
+}
+
+/// Finding 2 regression: an edit made WHILE an apply is in flight (not in the batch)
+/// must survive finish_apply, which clears only the pairs the batch actually wrote.
+#[test]
+fn finish_apply_keeps_edits_made_after_the_apply_started() {
+    use crate::metadata_manager::UiField;
+    let mut s = State::new(PlayerHandle::offline());
+    // The batch wrote (1, Title). While it ran, the user edited (2, Artist).
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Written".into());
+    s.metadata_mgr
+        .set_manual(2, UiField::Artist, "In progress".into());
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![],
+        }),
+        &[(1, UiField::Title)],
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        None,
+        "the written edit is cleared"
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(2, UiField::Artist),
+        Some("In progress"),
+        "the edit made during the apply survives"
+    );
+}
+
+/// Applying with a destructive destination (Embed) opens the "write to your
+/// files" confirm instead of writing; the reversible Overlay applies with none.
+#[test]
+fn embed_destination_requires_a_confirm_before_writing() {
+    let track = || TrackView {
+        audio_key: 1,
+        title: Some("Guess".into()),
+        artist: Some(std::sync::Arc::from("An Artist")),
+        album: Some(std::sync::Arc::from("An Album")),
+        inferred: soul_player_host::field_bits::TITLE,
+        confidence: 0,
+        ..Default::default()
+    };
+
+    // Embed: Apply opens the confirm and writes nothing yet.
+    let mut s = State::new(PlayerHandle::offline());
+    s.library = vec![track()];
+    s.metadata_mgr.rebuild(&s.library);
+    s.metadata_mgr.accept_all();
+    s.metadata_mgr.dest = MetaDest::Embed;
+    request_metadata_apply(&mut s);
+    assert!(
+        s.metadata_mgr.confirm_embed,
+        "Embed opens the confirm first"
+    );
+    assert!(!s.metadata_mgr.applying, "nothing is in flight yet");
+    assert!(
+        s.metadata_mgr.last_report.is_none(),
+        "nothing is written before confirming"
+    );
+
+    // Cancelling closes it without writing.
+    cancel_metadata_apply(&mut s);
+    assert!(!s.metadata_mgr.confirm_embed);
+    assert!(s.metadata_mgr.last_report.is_none());
+
+    // Overlay is reversible, so Apply runs without ever opening the confirm.
+    let mut s2 = State::new(PlayerHandle::offline());
+    s2.library = vec![track()];
+    s2.metadata_mgr.rebuild(&s2.library);
+    s2.metadata_mgr.accept_all();
+    s2.metadata_mgr.dest = MetaDest::Overlay;
+    request_metadata_apply(&mut s2);
+    assert!(!s2.metadata_mgr.confirm_embed, "Overlay needs no confirm");
 }
 
 #[test]

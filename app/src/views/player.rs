@@ -148,6 +148,34 @@ fn cover_placeholder(size: f32, corner: f32, p: &Palette) -> El {
         .child(icon(&icons::MUSIC, (size * 0.5).round()).color(p.text_secondary))
 }
 
+/// A GLYPHLESS muted box, the cold placeholder for an AVATAR: an artist card /
+/// hero overlays its own person silhouette, so a music-note underneath would show
+/// a second icon through the scrim (both an avatar and a music note). Just the
+/// neutral fill; the silhouette carries the "no photo" meaning on its own.
+fn avatar_placeholder(size: f32, corner: f32, p: &Palette) -> El {
+    el().key("cover")
+        .size(size, size)
+        .radius(corner)
+        .fill(p.muted)
+}
+
+/// Whether `frame` has no drawable tier yet (no decoded art and no ThumbHash
+/// placeholder): the genuinely-cold state where [`image_el`] would fall back to
+/// its music-note placeholder. An avatar caller uses this to substitute a
+/// glyphless box instead.
+fn frame_is_cold(frame: &crate::media::MediaFrame) -> bool {
+    frame
+        .full
+        .as_ref()
+        .filter(|i| i.error().is_none())
+        .is_none()
+        && frame
+            .placeholder
+            .as_ref()
+            .filter(|i| i.error().is_none())
+            .is_none()
+}
+
 /// The seed of the generated cover for track `id` when it has no art: its album (by title,
 /// matching how the library groups albums), else its artist, else its title, else a hash of its
 /// id. `Some` for any existing track (so an art-less track always shows a generated gradient, not
@@ -293,6 +321,11 @@ pub fn artist_cover(
         },
         DisplaySize { px: tex_px, scale },
     );
+    // Cold: a glyphless box, not the music-note placeholder, so the card's person
+    // silhouette never sits over a second (music) icon while the avatar loads.
+    if frame_is_cold(&frame) {
+        return avatar_placeholder(size, corner, p);
+    }
     image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 
@@ -315,6 +348,9 @@ pub fn artist_avatar(
         MediaRequest::ArtistAvatar { cover_id, seed },
         DisplaySize { px: size, scale },
     );
+    if frame_is_cold(&frame) {
+        return avatar_placeholder(size, corner, p);
+    }
     image_el(frame, None, true, size, corner, p, SurfaceFit::Fill)
 }
 

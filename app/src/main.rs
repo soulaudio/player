@@ -83,10 +83,10 @@ use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx, Waker, col, el, ro
 use parley_engine as _;
 use soul_player_host::{
     AlbumUidRef, Band, BandKind, BrowseAxis, Command, DspUnit, EqUnit, Event, FREQ_MAX, FREQ_MIN,
-    GAIN_LIMIT_DB, IndexingMode, LoudnessAnalysisMode, MAX_BANDS, PlayState, PlayerHandle, Q_MAX,
-    Q_MIN, RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress, SignalPath, SkippedGroup,
-    SourceCodec, SourceFormat, SourceKind, SourceStatus, TrackLoudness, TrackView, WatchUpdate,
-    default_bands,
+    GAIN_LIMIT_DB, IndexingMode, LoudnessAnalysisMode, MAX_BANDS, MetaDest, PlayState,
+    PlayerHandle, Q_MAX, Q_MIN, RepeatMode, ReplayGainMode, SPECTRUM_COLS, ScanProgress,
+    SignalPath, SkippedGroup, SourceCodec, SourceFormat, SourceKind, SourceStatus, TrackLoudness,
+    TrackView, WatchUpdate, WriteReport, default_bands,
     organize::{self, Strategy},
     remote::{KeyringStore, TokenStore},
 };
@@ -113,6 +113,7 @@ mod updater;
 // unit-tested on Linux/Windows CI too and `State` can name its types.
 mod macos_menu;
 mod media_session;
+mod metadata_manager;
 mod missing;
 mod notify;
 mod open_files;
@@ -1064,6 +1065,18 @@ struct State {
     /// fingerprint. The chip row otherwise re-scanned the WHOLE library (every
     /// track's genre, sorted + deduped) every frame while the panel was open.
     album_genre_set_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<[String]>)>>,
+    /// The "needs metadata review" track count, memoized by the library fingerprint.
+    /// The universal review toast is derived every frame on every route, so without
+    /// this it would re-scan the WHOLE library each frame; shared by the Tracks
+    /// banner, the toast, and the Settings warning so all three cost one scan per
+    /// library change. The apply-generation is folded into the fingerprint, so an
+    /// Apply re-counts.
+    needs_review_count_cache: std::cell::RefCell<Option<(u64, usize)>>,
+    /// The Metadata Manager's flattened row structure, memoized so the open modal
+    /// does not re-group the whole library (an album `String` per track) every
+    /// frame. Keyed by mode + library fingerprint + query + confidence filter; see
+    /// [`crate::views::metadata::MetaRowsCache`].
+    metadata_rows_cache: std::cell::RefCell<Option<crate::views::metadata::MetaRowsCache>>,
     /// The Artists grid's visible-artist indices, memoized by (library fingerprint,
     /// lowercased query). Same per-frame `to_lowercase`-per-artist cost the Albums
     /// grid had; recomputed only when the library or the query changes.
@@ -1093,6 +1106,38 @@ struct State {
     /// album row but is dropped from the album's play context; it plays normally
     /// everywhere else. Each hide/show persists through the store itself.
     hidden: hidden::HiddenStore,
+    /// The Metadata Manager's review-SESSION state (candidates derived from
+    /// the library's path-inferred/unresolved tracks, their guesses' accepted
+    /// state, the write destination), see [`metadata_manager::MetadataManager`].
+    /// NOT durable (unlike `hidden`/`playlists` above): the durable truth is
+    /// the host-owned metadata overlay. Default-constructed here; rebuilt on
+    /// navigation into the Manager's review view (`views::metadata::page`), via
+    /// the `Route::Metadata` hook in `navigate_to`/`navigate_top_level`.
+    pub(crate) metadata_mgr: metadata_manager::MetadataManager,
+    /// Bumped every time a metadata write is applied (overlay/embed). Mixed into
+    /// [`library_fingerprint`](Self::library_fingerprint) so an Apply invalidates
+    /// the memoized album/artist/track/genre groupings even when the change
+    /// touches only a few tracks the fingerprint's sampling would otherwise miss.
+    pub(crate) metadata_apply_gen: u64,
+    /// Cancel flag for an in-flight embed Apply: the footer's Cancel button sets
+    /// it, the host's `apply_metadata_edits_cancellable` checks it between files.
+    /// An `Arc` so the apply worker thread shares it with the UI thread.
+    pub(crate) metadata_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Settings -> Music Data: the Metadata Manager's default write destination,
+    /// seeded into `metadata_mgr.dest` once, at [`State::new`]. Persisted; changing
+    /// it never touches an already-open review session's live choice (only the
+    /// NEXT fresh one), so it can't yank the destination out from under an
+    /// in-progress Apply.
+    pub(crate) metadata_default_dest: MetaDest,
+    /// Keep a `.bak` of each original file when the Metadata Manager writes to
+    /// the Embed/Both destination. Persisted, default on; threaded through
+    /// `apply_metadata_edits` and toggleable per-apply in the Manager footer.
+    pub(crate) metadata_embed_backup: bool,
+    /// Apply policy: when true, a pending edit is written only where the track's
+    /// field is currently empty (a safe bulk "fill the gaps"); when false
+    /// (default), an edit overrides the existing value. Session-only, toggled in
+    /// the Manager footer.
+    pub(crate) metadata_fill_only: bool,
     /// The text buffer the Playlists list page's inline "New playlist" field
     /// draws and the user types into. Confirming (Enter or the button)
     /// creates a playlist named by the trimmed text and resets this buffer;
@@ -1744,6 +1789,10 @@ struct State {
     media_last_id: Option<u32>,
     media_last_playing: bool,
     media_last_stopped: bool,
+    /// Hash of the loaded track's last-pushed title/artist/album, so a Fix-Tags edit to
+    /// the CURRENTLY playing track (same id) re-pushes its metadata to the OS session
+    /// instead of leaving the stale title until the next track.
+    media_last_meta_rev: u64,
     media_last_push: Option<std::time::Instant>,
     /// Last now-playing id / play-state reflected in the system-tray menu (its header +
     /// Play/Pause label), so a tray refresh only rebuilds the native menu on a real change.
@@ -1752,6 +1801,10 @@ struct State {
     tray_last_id: Option<u32>,
     #[cfg(not(target_os = "macos"))]
     tray_last_playing: bool,
+    /// The title last pushed to the tray, so a Fix-Tags edit to the CURRENTLY playing
+    /// track (same id) refreshes the tray menu/tooltip instead of leaving a stale title.
+    #[cfg(not(target_os = "macos"))]
+    tray_last_title: Option<String>,
     /// The core-backed `soul-audio-media::MediaStore` wrapper (`media::MediaCache`): covers,
     /// artists, generated, custom images AND the album-scans gallery resolve through it.
     /// Wired with the app's `Waker` in `setup_art`, rebound on every library swap, and pumped
@@ -1824,6 +1877,33 @@ struct State {
     /// search (case-insensitive substring over title/artist/album; empty = no
     /// filter). `/` on the Tracks page focuses it.
     library_search: rune::TextEdit,
+    /// The Metadata Manager's "Fix Tags" modal search field: a live text filter
+    /// over the review grid (matched against each candidate's label + guessed
+    /// values). Lives here, not in `metadata_mgr`, because `rune::TextEdit` is
+    /// not `Clone`/`PartialEq` (which that slice derives); the slice's filter
+    /// logic reads this as a query string. Cleared when the modal opens.
+    pub(crate) metadata_search: rune::TextEdit,
+    /// (All tracks) the in-progress text for the cell being edited inline, if
+    /// any (`metadata_mgr.editing` says which cell). On State for the same reason
+    /// as `metadata_search`: `rune::TextEdit` is not `Clone`/`PartialEq`.
+    pub(crate) metadata_edit_buf: rune::TextEdit,
+    /// (All tracks) the value typed into the bulk "Set field" bar, applied to every
+    /// selected track at once. On State for the same reason as `metadata_search`.
+    pub(crate) metadata_bulk_buf: rune::TextEdit,
+    /// (All tracks) the "add a value" draft for the multi-value token field
+    /// (artists / genres), and which `(audio_key, field)` token field it belongs
+    /// to. Kept separate from `metadata_edit_buf` (the inline scalar cell) because
+    /// a token add APPENDS a chip rather than replacing the whole value.
+    pub(crate) metadata_token_buf: rune::TextEdit,
+    pub(crate) metadata_token_target: Option<(u64, crate::metadata_manager::UiField)>,
+    /// (All tracks) the search text in the genre multi-select popover. Which
+    /// track's genre combo is open is held by `open_dropdown` (keyed
+    /// `meta-genre-<audio_key>`); this is its live filter query.
+    pub(crate) metadata_combo_query: rune::TextEdit,
+    /// (All tracks) the album group header being renamed inline, as the library
+    /// indices it spans; committing writes the new Album to every one. `None` when
+    /// no group header is being edited. Reuses `metadata_edit_buf` for the text.
+    pub(crate) metadata_group_edit: Option<std::rc::Rc<[usize]>>,
     /// The resizable sidebar's width (clamped 240–480) and whether it's collapsed
     /// to a thin rail. Persisted via [`config::load_sidebar`]/[`config::save_sidebar`]
     /// and driven by the drag handle in `views::sidebar`.
@@ -2066,12 +2146,23 @@ impl State {
             visible_genre_tracks_cache: std::cell::RefCell::new(None),
             visible_albums_cache: std::cell::RefCell::new(None),
             album_genre_set_cache: std::cell::RefCell::new(None),
+            needs_review_count_cache: std::cell::RefCell::new(None),
+            metadata_rows_cache: std::cell::RefCell::new(None),
             visible_artists_cache: std::cell::RefCell::new(None),
             visible_genres_cache: std::cell::RefCell::new(None),
             resolved_playlist_cache: std::cell::RefCell::new(None),
             playlist_cover_cache: std::cell::RefCell::new(None),
             playlists,
             hidden,
+            metadata_mgr: metadata_manager::MetadataManager {
+                dest: config::load_metadata_default_dest(),
+                ..metadata_manager::MetadataManager::default()
+            },
+            metadata_apply_gen: 0,
+            metadata_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metadata_default_dest: config::load_metadata_default_dest(),
+            metadata_embed_backup: config::load_metadata_embed_backup(),
+            metadata_fill_only: false,
             playlist_new_buf: rune::TextEdit::new(""),
             playlist_search: rune::TextEdit::new(""),
             playlists_adding: false,
@@ -2244,11 +2335,14 @@ impl State {
             media_last_id: None,
             media_last_playing: false,
             media_last_stopped: true,
+            media_last_meta_rev: 0,
             media_last_push: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_id: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_playing: false,
+            #[cfg(not(target_os = "macos"))]
+            tray_last_title: None,
             media: media::MediaCache::new(),
             scans_viewer: None,
             scans_pan_start: [0.0, 0.0],
@@ -2272,6 +2366,13 @@ impl State {
             rosetta_offer: false,
             uninstall_confirm: false,
             library_search: rune::TextEdit::new(""),
+            metadata_search: rune::TextEdit::new(""),
+            metadata_edit_buf: rune::TextEdit::new(""),
+            metadata_bulk_buf: rune::TextEdit::new(""),
+            metadata_token_buf: rune::TextEdit::new(""),
+            metadata_token_target: None,
+            metadata_combo_query: rune::TextEdit::new(""),
+            metadata_group_edit: None,
             sidebar_width,
             sidebar_collapsed,
             ui_zoom: sane_zoom(config::load_ui_zoom()),
@@ -2341,6 +2442,10 @@ impl State {
     pub(crate) fn library_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        // A metadata write (overlay/embed Apply) bumps this, so every grouping
+        // memo rebuilds even when the change touches only a few tracks that the
+        // track sampling below would otherwise skip.
+        self.metadata_apply_gen.hash(&mut h);
         let lib = &self.library;
         lib.len().hash(&mut h);
         let n = lib.len();
@@ -2398,7 +2503,7 @@ impl State {
     /// Whether a scan (a fresh source add, a rescan, a streaming fill) is in flight. While one is,
     /// the Tracks page shows its real (progressively-growing) rows rather than a cold skeleton, so
     /// the streaming partials stay visible instead of being hidden behind placeholder tiles.
-    fn tracks_scan_in_flight(&self) -> bool {
+    pub(crate) fn tracks_scan_in_flight(&self) -> bool {
         self.scan_progress.is_some() || !self.scanning_sources.is_empty()
     }
 
@@ -3443,6 +3548,29 @@ impl State {
     /// The sorted, deduped set of non-empty genres across the library, for the
     /// Albums Filters chip row. Memoized by the library fingerprint so the panel
     /// doesn't re-scan the WHOLE library every frame while it is open.
+    /// Tracks needing metadata review, memoized by the library fingerprint so the
+    /// banner / universal toast / Settings warning share one scan per library
+    /// change instead of re-scanning every frame. See [`needs_review_count_cache`].
+    pub(crate) fn needs_review_count(&self) -> usize {
+        // A scan in flight means the library is still filling: its partial, not-yet-
+        // resolved rows would flag a jarring and WRONG "needs review" count, so hold
+        // the badge at 0 until the scan settles. The real count is computed on the
+        // completed library's fingerprint right after (this early return skips the
+        // cache, so the stale pre-scan value is never served either).
+        if self.tracks_scan_in_flight() {
+            return 0;
+        }
+        let fp = self.library_fingerprint();
+        if let Some((cfp, n)) = self.needs_review_count_cache.borrow().as_ref()
+            && *cfp == fp
+        {
+            return *n;
+        }
+        let n = metadata_manager::needs_metadata_count(&self.library);
+        *self.needs_review_count_cache.borrow_mut() = Some((fp, n));
+        n
+    }
+
     pub(crate) fn album_genre_set(&self) -> std::rc::Rc<[String]> {
         let fp = self.library_fingerprint();
         if let Some((cfp, set)) = self.album_genre_set_cache.borrow().as_ref()
@@ -5623,6 +5751,23 @@ pub(crate) fn set_radio_autoplay(s: &mut State, on: bool) {
     config::save_radio_autoplay(on);
 }
 
+/// Set + persist the Metadata Manager's default write destination (Settings ->
+/// Music Data). Only seeds a FRESH review session going forward
+/// (`State::new`/the next time `metadata_default_dest` is read); an already-open
+/// session's live `metadata_mgr.dest` is untouched, see `State::metadata_default_dest`.
+pub(crate) fn set_metadata_default_dest(s: &mut State, dest: MetaDest) {
+    s.metadata_default_dest = dest;
+    config::save_metadata_default_dest(dest);
+}
+
+/// Set + persist whether an Embed/Both write keeps a `.bak` of each original file
+/// (Settings -> Music Data). See `State::metadata_embed_backup`'s doc: v1
+/// persists/displays this only, the host's embed writer still always backs up.
+pub(crate) fn set_metadata_embed_backup(s: &mut State, on: bool) {
+    s.metadata_embed_backup = on;
+    config::save_metadata_embed_backup(on);
+}
+
 /// Set + persist whether listening history is recorded at all (Settings -> Music
 /// Data -> Listening History "Record listening history" toggle). Turning it off
 /// stops new recording; it does not erase what is already stored, only "Clear
@@ -6019,6 +6164,261 @@ pub(crate) fn toggle_dropdown(s: &mut State, key: &str) {
 /// Close any open dropdown (an outside click, or after a choice is made).
 pub(crate) fn close_dropdown(s: &mut State) {
     s.open_dropdown = None;
+}
+
+// ---- Metadata Manager apply flow (Fix Tags -> choose destination -> Apply) ----
+
+/// The Apply button's handler: start writing the accepted guesses, or open the
+/// "write to your files" confirm first for a destructive destination.
+///
+/// A no-op when there is nothing accepted (the button is disabled then too) or
+/// an apply is already in flight (so a double-press can't start a second batch).
+/// `Embed`/`Both` write the user's audio files, so they park on the confirm
+/// ([`confirm_metadata_apply`] runs the actual write); `Overlay` is the
+/// reversible host overlay, so it applies straight away.
+/// Open the Metadata Manager's "Fix Tags" modal: clear the search field and let
+/// the slice reset its filters + rebuild the review candidates from the live
+/// library. The Library "N tracks need metadata" banner's one entry point.
+pub(crate) fn open_metadata_manager(s: &mut State) {
+    // The Manager edits the live library; while a scan is filling it, the rows are
+    // partial and an apply would race the scan, so the launcher is disabled and
+    // this is a no-op until the scan settles.
+    if s.tracks_scan_in_flight() {
+        return;
+    }
+    s.metadata_search = rune::TextEdit::new("");
+    s.metadata_mgr.show(&s.library);
+    // Open on the review tab when the scanner has flagged something; otherwise
+    // land straight on the free-form All-tracks editor (nothing to review).
+    let mode = if s.needs_review_count() > 0 {
+        metadata_manager::MetadataMode::Review
+    } else {
+        metadata_manager::MetadataMode::AllTracks
+    };
+    s.metadata_mgr.set_mode(mode);
+}
+
+/// Close the "Fix Tags" modal (backdrop click / Escape / the ✕). Leaves the
+/// review decisions intact; a reopen rebuilds from the live library.
+pub(crate) fn close_metadata_manager(s: &mut State) {
+    s.metadata_mgr.hide();
+}
+
+/// Whether the current library is entirely remote (no local files). Embedding writes to
+/// local files, so for a remote-only library the embed destinations are unavailable and
+/// the effective destination is always the reversible overlay. The `all` short-circuits
+/// on the first local track, so a local/mixed library costs O(1).
+pub(crate) fn metadata_remote_only(s: &State) -> bool {
+    !s.library.is_empty() && s.library.iter().all(|t| t.remote_source.is_some())
+}
+
+pub(crate) fn request_metadata_apply(s: &mut State) {
+    if s.metadata_mgr.applying || !s.metadata_mgr.has_pending_edits() {
+        return;
+    }
+    // A remote-only library can't embed (no local files); the apply falls back to the
+    // overlay, which needs no "write to your files" confirm.
+    if !metadata_remote_only(s) && matches!(s.metadata_mgr.dest, MetaDest::Embed | MetaDest::Both) {
+        s.metadata_mgr.confirm_embed = true;
+        return;
+    }
+    spawn_metadata_apply(s);
+}
+
+/// Confirm the "write to your files" dialog: close it and run the write for the
+/// (destructive) destination the user picked.
+pub(crate) fn confirm_metadata_apply(s: &mut State) {
+    s.metadata_mgr.confirm_embed = false;
+    spawn_metadata_apply(s);
+}
+
+/// Dismiss the "write to your files" confirm without writing anything.
+pub(crate) fn cancel_metadata_apply(s: &mut State) {
+    s.metadata_mgr.confirm_embed = false;
+}
+
+/// Write the accepted guesses off the UI thread, folding the result back via
+/// [`finish_apply`]. `apply_metadata_edits` may touch the filesystem (the
+/// `Embed` path copies + atomically renames each file, then rescans), so it is
+/// never run inline on the UI thread in the running app. Mirrors
+/// `connect_remote_source`'s shape: spawn with a cloned host + `AppHandle`, or
+/// fall back to an inline call when there is no `app_handle` (headless tests).
+/// Drop, from each edit, any field the track already has a non-blank value for,
+/// so a "fill empty only" apply never overwrites an existing tag. An edit left
+/// with no fields is removed entirely.
+fn filter_fill_only(
+    mut edits: Vec<soul_player_host::TrackEdit>,
+    library: &[TrackView],
+) -> Vec<soul_player_host::TrackEdit> {
+    use crate::metadata_manager::UiField;
+    let by_key: std::collections::HashMap<u64, &TrackView> =
+        library.iter().map(|t| (t.audio_key, t)).collect();
+    edits.retain_mut(|e| {
+        if let Some(t) = by_key.get(&e.audio_key) {
+            e.fields.retain(|(mf, _)| {
+                UiField::from_meta_field(*mf)
+                    .value_of(t)
+                    .is_none_or(|v| v.trim().is_empty())
+            });
+        }
+        !e.fields.is_empty()
+    });
+    edits
+}
+
+fn spawn_metadata_apply(s: &mut State) {
+    // Flush a value typed into an inline cell but not yet Enter-committed, so a
+    // press of Apply never silently drops the edit the user is mid-typing.
+    views::metadata::commit_meta_edit(s);
+    views::metadata::commit_group_edit(s);
+    let mut edits = s.metadata_mgr.pending_edits();
+    // Fill-empty policy: keep only edits to fields the track does not already have.
+    if s.metadata_fill_only {
+        edits = filter_fill_only(edits, &s.library);
+    }
+    if edits.is_empty() {
+        // Under Fill-empty, the batch can legitimately empty out (every accepted field
+        // is already populated). The Apply button was enabled on the PRE-filter count,
+        // so a silent return reads as a dead button: surface a "nothing to fill" result
+        // instead of doing nothing visible.
+        if s.metadata_fill_only {
+            s.metadata_mgr.apply_notice = Some(metadata_manager::ApplyNotice::Applied {
+                applied: 0,
+                failed: 0,
+            });
+        }
+        return;
+    }
+    // Remote-only libraries can't embed; force the reversible overlay so a remote apply
+    // never fails every track on a path it can't resolve.
+    let dest = if metadata_remote_only(s) {
+        MetaDest::Overlay
+    } else {
+        s.metadata_mgr.dest
+    };
+    let keep_backup = s.metadata_embed_backup;
+    // The (track, field) pairs THIS batch writes, snapshotted before the edits move to
+    // the worker: finish_apply removes exactly these on success, so an edit the user
+    // makes while the apply runs (not in this set) is never wiped.
+    let applied_pairs: Vec<(u64, metadata_manager::UiField)> = edits
+        .iter()
+        .flat_map(|e| {
+            let key = e.audio_key;
+            e.fields
+                .iter()
+                .map(move |(mf, _)| (key, metadata_manager::UiField::from_meta_field(*mf)))
+        })
+        .collect();
+    s.metadata_mgr.applying = true;
+    // Clear any stale toast from a previous apply so only this run's result shows.
+    s.metadata_mgr.apply_notice = None;
+    // Fresh cancel flag for this run; the Cancel button sets it, the host checks
+    // it between files. Shared with the worker thread via the Arc.
+    s.metadata_cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let cancel = s.metadata_cancel.clone();
+    match s.app_handle.clone() {
+        Some(handle) => {
+            let host = s.host.clone();
+            std::thread::spawn(move || {
+                // Guard the worker: finish_apply is the ONLY place that clears
+                // `applying`, so a panic here (e.g. a poisoned lock) would otherwise
+                // strand the Manager busy forever. Fold a synthetic error instead.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel)
+                }))
+                .unwrap_or_else(|_| Err(std::io::Error::other("the metadata write panicked")));
+                handle.update(move |s: &mut State, _tx: &mut Tx| {
+                    finish_apply(s, result, &applied_pairs);
+                });
+            });
+        }
+        None => {
+            let result =
+                s.host
+                    .apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
+            finish_apply(s, result, &applied_pairs);
+        }
+    }
+}
+
+/// Fold a finished Apply back onto the UI thread (see [`spawn_metadata_apply`]).
+/// Records the report for the in-view result panel, raises a summary toast, then
+/// re-reads the library and rebuilds the review session so the applied edits drop
+/// out of it (an overlay edit shows up on the very next `views_by`; an embed
+/// rescan has already refreshed the projection host-side). On a hard failure
+/// there is no report, so the panel clears and only the error toast remains.
+pub(crate) fn finish_apply(
+    s: &mut State,
+    result: std::io::Result<WriteReport>,
+    applied_pairs: &[(u64, metadata_manager::UiField)],
+) {
+    s.metadata_mgr.applying = false;
+    s.metadata_mgr.apply_notice = Some(match &result {
+        Ok(report) => metadata_manager::ApplyNotice::Applied {
+            applied: report.applied,
+            failed: report.failed.len(),
+        },
+        Err(err) => metadata_manager::ApplyNotice::Failed(err.to_string()),
+    });
+    // Bump the apply generation ONLY on a successful write: mixed into
+    // library_fingerprint, it forces every memoized album/artist/track/genre
+    // grouping to rebuild (the fingerprint's sampling alone can miss a handful
+    // of changed tracks). A hard failure wrote nothing, so skip the rebuild.
+    let wrote = result.is_ok();
+    s.metadata_mgr.last_report = result.ok();
+    if wrote {
+        s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+        // Drop the written edits ONLY when the whole batch landed: the embed backend
+        // returns Ok even when some tracks are in `report.failed`, and a mid-batch
+        // Cancel leaves the rest unwritten (and absent from `failed`). The report
+        // exposes failed keys but not applied keys, so on any failure/cancel we keep
+        // every edit for a retry (re-applying a written track is idempotent). The
+        // overlay dest never fails or cancels, so a pure-overlay apply always clears.
+        let cancelled = s.metadata_cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let fully_applied = s
+            .metadata_mgr
+            .last_report
+            .as_ref()
+            .is_none_or(|r| r.failed.is_empty());
+        if fully_applied && !cancelled {
+            // Remove ONLY the pairs this batch wrote, keeping any edit the user made
+            // after the apply started (never in the batch, so never written).
+            s.metadata_mgr.clear_applied(applied_pairs);
+        }
+    }
+    // Refetch the library so applied overrides show and rebuild the review
+    // session so applied tracks drop out of it.
+    s.library = s.host.views_by(s.sort_axis);
+    s.metadata_mgr.rebuild(&s.library);
+}
+
+/// Open the "remove the whole overlay?" confirm. A no-op when there is no overlay
+/// to remove (the launcher button only shows then anyway).
+pub(crate) fn request_remove_metadata_overlay(s: &mut State) {
+    if !s.host.metadata_overlay_is_empty() {
+        s.metadata_mgr.confirm_remove_overlay = true;
+    }
+}
+
+/// Dismiss the remove-overlay confirm without removing anything.
+pub(crate) fn cancel_remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+}
+
+/// Remove the ENTIRE reversible overlay (revert every override to its scanned
+/// value) and refresh the library the same way an Apply does. The audio files are
+/// untouched - an embed write stays in the files with its `.bak`.
+pub(crate) fn remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+    let removed = s.host.clear_metadata_overlay().unwrap_or(0);
+    if removed == 0 {
+        return;
+    }
+    s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+    s.metadata_mgr.last_report = None;
+    s.library = s.host.views_by(s.sort_axis);
+    s.metadata_mgr.rebuild(&s.library);
 }
 
 // ---- Remote source connect form (Settings → Add Source → Remote server) ----
@@ -6595,6 +6995,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // the feature is enabled; see `crate::devices`).
     overlays.extend(views::devices::overlay(s, &p));
     overlays.extend(views::add_to_playlist::overlay(s, &p));
+    // The Metadata Manager's "Fix Tags" modal workspace, then its "write to your
+    // files" confirm above it (Embed/Both destinations draw over the modal).
+    overlays.extend(views::metadata::overlay(s, &p, cx, scale));
+    overlays.extend(views::metadata::confirm_overlay(s, &p));
+    overlays.extend(views::metadata::confirm_remove_overlay(s, &p));
+    // The genre multi-select popover, anchored to whichever "+ Add Genre" is open
+    // (mounted at root so it escapes the modal's scroll clip).
+    overlays.extend(views::metadata::genre_combo_overlay(s, &p));
     // Before the artwork dialogs, so pressing the edit-details cover opens the manage/crop
     // flow layered ABOVE this dialog (and returns to it on dismiss).
     overlays.extend(views::playlist_detail::edit_details_overlay(s, &p, scale));
@@ -7189,6 +7597,7 @@ fn refresh_tray_menu(s: &mut State) {
         .now_playing_id
         .and_then(|id| s.track(id))
         .and_then(|t| t.title.clone());
+    s.tray_last_title = title.clone();
     if let Ok(guard) = TRAY.lock()
         && let Some(tray) = guard.as_ref()
     {
@@ -7203,8 +7612,19 @@ fn feed_media_session(s: &mut State) {
     // (track, playing) change so the native menu is not rebuilt every tick. Done before the
     // media-session gate below so it tracks playback even if the OS session never came up.
     #[cfg(not(target_os = "macos"))]
-    if s.now_playing_id != s.tray_last_id || s.playing != s.tray_last_playing {
-        refresh_tray_menu(s);
+    {
+        // Refresh on a track change, a play/pause flip, OR a retag of the SAME playing
+        // track (its title changed) so a Fix-Tags edit updates the tray immediately.
+        let cur_title = s
+            .now_playing_id
+            .and_then(|id| s.track(id))
+            .and_then(|t| t.title.clone());
+        if s.now_playing_id != s.tray_last_id
+            || s.playing != s.tray_last_playing
+            || cur_title != s.tray_last_title
+        {
+            refresh_tray_menu(s);
+        }
     }
 
     let Some(tx) = s.media_tx.clone() else {
@@ -7215,15 +7635,27 @@ fn feed_media_session(s: &mut State) {
     // status. `now_playing_id.is_none()` alone misses it, because Stop leaves
     // the track loaded.
     let stopped_now = s.now_playing_id.is_none() || s.play_state == PlayState::Stopped;
+    // Hash the loaded track's displayed title/artist/album so a Fix-Tags edit to the
+    // currently-playing track (same id) re-pushes its metadata to the OS session.
+    let cur_meta_rev = s.now_playing_id.and_then(|id| s.track(id)).map_or(0, |t| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.title.hash(&mut h);
+        t.artist.hash(&mut h);
+        t.album.hash(&mut h);
+        h.finish()
+    });
     let prev = media_session::Snapshot {
         id: s.media_last_id,
         playing: s.media_last_playing,
         stopped: s.media_last_stopped,
+        meta_rev: s.media_last_meta_rev,
     };
     let cur = media_session::Snapshot {
         id: s.now_playing_id,
         playing: s.playing,
         stopped: stopped_now,
+        meta_rev: cur_meta_rev,
     };
     let since = s
         .media_last_push
@@ -7252,6 +7684,7 @@ fn feed_media_session(s: &mut State) {
     s.media_last_id = s.now_playing_id;
     s.media_last_playing = s.playing;
     s.media_last_stopped = stopped_now;
+    s.media_last_meta_rev = cur_meta_rev;
 }
 
 /// The window's native handle as an `isize` (Windows HWND) for the media session's
@@ -7539,6 +7972,20 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut 
         // still closes an open overlay first; Backspace is consumed by a focused text field
         // before it reaches here, so it only steps back when not typing.
         A::Back => go_back(s),
+        // Undo / redo the Fix-Tags Manager's pending edits, only while it is open
+        // (a no-op key everywhere else). A focused cell editor consumes the key for
+        // its own text undo before this is reached, so it steps the edit history
+        // only when not typing in a cell.
+        A::ManagerUndo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.undo();
+            }
+        }
+        A::ManagerRedo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.redo();
+            }
+        }
     }
 }
 
@@ -7836,6 +8283,7 @@ fn main() -> anyhow::Result<()> {
             ("maximized", scene_maximized),
             ("settings-music", scene_settings_music),
             ("settings-music-scanning", scene_settings_music_scanning),
+            ("settings-music-review", scene_settings_music_review),
             ("settings-keyboard", scene_settings_keyboard),
             ("settings-audio", scene_settings_audio),
             ("settings-audio-eq", scene_settings_audio_eq),
@@ -7895,6 +8343,17 @@ fn main() -> anyhow::Result<()> {
             ("artists", scene_artists),
             ("artist-detail", scene_artist_detail),
             ("genres", scene_genres),
+            ("metadata", scene_metadata),
+            ("metadata-empty", scene_metadata_empty),
+            ("metadata-search-empty", scene_metadata_search_empty),
+            ("metadata-de", scene_metadata_de),
+            ("metadata-es", scene_metadata_es),
+            ("metadata-zh", scene_metadata_zh),
+            ("metadata-cs", scene_metadata_cs),
+            ("metadata-ja", scene_metadata_ja),
+            ("metadata-all", scene_metadata_all),
+            ("metadata-bulk", scene_metadata_bulk),
+            ("metadata-genre", scene_metadata_genre),
             ("grid", scene_grid),
             ("albums-filters", scene_albums_filters),
             ("grid-playing", scene_grid_playing),

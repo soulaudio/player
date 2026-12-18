@@ -148,7 +148,32 @@ fn attribution(t: &TrackView, view: ArtistCreditView) -> Vec<(String, String)> {
         )
     };
     match single {
-        Some(a) => vec![(grouping_key(key, a), a.to_string())],
+        Some(a) => {
+            // A multi-value single field - an overlay override that SPLIT a weirdly
+            // combined artist into "A; B", or a raw multi-artist string the scan
+            // left un-split - attributes the track to EACH artist, so splitting one
+            // combined artist reindexes into a proper page per artist (and removing
+            // one drops that page) instead of a single combined "A; B" bucket. The
+            // split parts group by name (the override cleared the combined entity
+            // key); a plain single artist keeps its stable entity key.
+            let parts: Vec<&str> = a
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() > 1 {
+                let mut out: Vec<(String, String)> = Vec::new();
+                for n in parts {
+                    let k = grouping_key("", n);
+                    if !out.iter().any(|(ok, _)| ok == &k) {
+                        out.push((k, n.to_string()));
+                    }
+                }
+                out
+            } else {
+                vec![(grouping_key(key, a), a.to_string())]
+            }
+        }
         None => {
             let u = t!("library.unknown").to_string();
             vec![(u.clone(), u)]
@@ -1221,6 +1246,36 @@ mod tests {
         let b = artists.iter().find(|x| x.name == "B").expect("artist B");
         assert_eq!(a.ids, vec![1, 2], "A has its own track and the feature");
         assert_eq!(b.ids, vec![2], "B appears only on the feature track");
+    }
+
+    /// Splitting a weirdly-combined artist into "A; B" via the Manager (an overlay
+    /// override: a single-field multi-value artist with no credit list) reindexes
+    /// into a proper page PER artist, not one combined "A; B" page; removing one
+    /// back to a single name collapses to one page.
+    #[test]
+    fn a_split_combined_artist_reindexes_into_a_page_per_artist() {
+        let lib = vec![tv(1, "Artist A; Artist B")];
+        let artists = group_artists(&lib, ArtistCreditView::Performers);
+        assert_eq!(
+            artists.len(),
+            2,
+            "two pages, not one combined: {:?}",
+            artists.iter().map(|a| &a.name).collect::<Vec<_>>()
+        );
+        let a = artists
+            .iter()
+            .find(|x| x.name == "Artist A")
+            .expect("page A");
+        let b = artists
+            .iter()
+            .find(|x| x.name == "Artist B")
+            .expect("page B");
+        assert_eq!(a.ids, vec![1], "the track appears under Artist A");
+        assert_eq!(b.ids, vec![1], "and under Artist B");
+        // Remove one (down to a single name): back to one page.
+        let one = group_artists(&[tv(1, "Artist A")], ArtistCreditView::Performers);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, "Artist A");
     }
 
     /// With `album_artists_only`, a one-off featured guest never earns a card: a feature

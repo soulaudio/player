@@ -398,6 +398,14 @@ pub(crate) fn import_library(s: &mut State) {
             return;
         }
     };
+    // When the toggle is on, also write the user's playlists as `.m3u8` on the device.
+    // Gathered here (needs the library + playlist store on the main thread); the worker
+    // writes them after the copy, keeping only entries whose files landed on the device.
+    let playlists = if s.import_playlists {
+        gather_playlists(s)
+    } else {
+        Vec::new()
+    };
     let Some(ah) = s.app_handle.clone() else {
         return;
     };
@@ -421,6 +429,12 @@ pub(crate) fn import_library(s: &mut State) {
         });
         drop(tx);
         let _ = reader.join();
+        // After the files land, write any gathered playlists (filtered to what is now
+        // on the device) and fold the count into the summary.
+        let result = result.map(|mut summary| {
+            summary.playlists = import::write_playlists(&dest, &playlists);
+            summary
+        });
         ah.update(move |s: &mut State, _tx: &mut Tx| {
             s.import = match result {
                 Ok(summary) => ImportState::Succeeded(summary),
@@ -428,6 +442,54 @@ pub(crate) fn import_library(s: &mut State) {
             };
         });
     });
+}
+
+/// Gather the user's playlists as device `.m3u8` payloads for the import worker: each
+/// playlist resolved to its live tracks (in entry order), each track mapped to the
+/// device-relative path [`import::plan_tracks`] will place it at, with `#EXTINF`
+/// metadata. Remote-only (unresolvable to a local file) entries are dropped, since they
+/// cannot be on the device. Runs on the main thread (needs the library + playlist store).
+fn gather_playlists(s: &State) -> Vec<(String, Vec<import::M3uEntry>)> {
+    use std::collections::HashMap;
+    let by_id: HashMap<u32, &crate::TrackView> = s.library.iter().map(|t| (t.id, t)).collect();
+    let mut out = Vec::new();
+    for pl in s.playlists.list() {
+        let Some(entries) = s.playlists.get(pl.id).map(|p| &p.entries) else {
+            continue;
+        };
+        let resolved = s.host.resolve_playlist(entries);
+        let ids: Vec<u32> = resolved.resolved.iter().flatten().copied().collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let m3u: Vec<import::M3uEntry> = ids
+            .iter()
+            .zip(s.host.paths_of(&ids))
+            .filter_map(|(id, path)| {
+                let src = path?; // remote-only tracks resolve to None: not on the device
+                let tv = by_id.get(id)?;
+                let ts = import::TrackSource {
+                    src,
+                    artist: tv.artist.as_deref().map(str::to_owned),
+                    album: tv.album.as_deref().map(str::to_owned),
+                };
+                Some(import::M3uEntry {
+                    rel_path: import::device_rel_path(&ts)?,
+                    duration_secs: if tv.duration_secs > 0.0 {
+                        tv.duration_secs.round() as i64
+                    } else {
+                        -1
+                    },
+                    artist: tv.artist.as_deref().unwrap_or_default().to_owned(),
+                    title: tv.title.as_deref().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect();
+        if !m3u.is_empty() {
+            out.push((String::from(&*pl.name), m3u));
+        }
+    }
+    out
 }
 
 /// An album as a selectable import row: its key, title, artist, and track count, built
@@ -585,6 +647,11 @@ pub(crate) fn toggle_import_album(s: &mut State, album_key: u32) {
     s.import_diff = DiffState::Idle; // the preview no longer matches the selection
 }
 
+/// Toggle whether a device import also writes the user's playlists as `.m3u8`.
+pub(crate) fn toggle_import_playlists(s: &mut State) {
+    s.import_playlists = !s.import_playlists;
+}
+
 /// Add or remove a set of albums (by key) from the import selection. Used by the
 /// checklist's "select all / clear" over whatever albums are currently visible (so it
 /// respects an active search filter).
@@ -611,6 +678,7 @@ pub(crate) fn close_device_dialog(s: &mut State) {
     s.import_search = rune::TextEdit::new("");
     s.import_axis = ImportAxis::default();
     s.import_diff = DiffState::Idle;
+    s.import_playlists = false;
     check_update(s);
 }
 

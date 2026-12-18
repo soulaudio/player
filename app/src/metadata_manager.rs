@@ -374,6 +374,8 @@ pub(crate) struct MetadataManager {
     /// user's audio files) until the user confirms. `Overlay` is reversible and
     /// skips it.
     pub(crate) confirm_embed: bool,
+    /// True while the "remove the whole overlay?" confirm is open.
+    pub(crate) confirm_remove_overlay: bool,
     /// The transient outcome of the last Apply, surfaced as a toast (see
     /// [`ApplyNotice`]); `None` once dismissed or before the first Apply.
     pub(crate) apply_notice: Option<ApplyNotice>,
@@ -433,6 +435,7 @@ impl Default for MetadataManager {
             dirty: false,
             applying: false,
             confirm_embed: false,
+            confirm_remove_overlay: false,
             apply_notice: None,
             open: false,
             conf_filter: ConfFilter::All,
@@ -565,6 +568,7 @@ impl MetadataManager {
             guess.accepted = false;
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Set every guess's acceptance to `accepted` across only the candidates at
@@ -582,6 +586,7 @@ impl MetadataManager {
             }
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Open the "Fix Tags" modal: reset the confidence filter + expansions to a
@@ -633,6 +638,19 @@ impl MetadataManager {
     /// point, not an undoable edit.
     pub(crate) fn clear_manual(&mut self) {
         self.manual.clear();
+        self.editing = None;
+        self.selected.clear();
+        self.reset_history();
+    }
+
+    /// Drop only the manual edits a successful Apply just WROTE (the batch's
+    /// `(key, field)` pairs), keeping any edit made AFTER the apply started (not in the
+    /// batch) so an in-flight write never erases newer in-progress work. Resets the
+    /// undo history to the surviving pending edits as the new written baseline.
+    pub(crate) fn clear_applied(&mut self, applied: &[(u64, UiField)]) {
+        for pair in applied {
+            self.manual.remove(pair);
+        }
         self.editing = None;
         self.selected.clear();
         self.reset_history();

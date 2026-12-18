@@ -206,8 +206,23 @@ fn grid_version(s: &State) -> u64 {
             .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)),
     );
     // Order-independent fold over the expanded set (commutative add).
-    v.wrapping_add(m.expanded.iter().fold(0u64, |a, &k| {
+    v = v.wrapping_add(m.expanded.iter().fold(0u64, |a, &k| {
         a.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }));
+    // The All-tracks manual overrides: fold the map so that changing / adding /
+    // removing an override - an inline edit, a bulk Set-field, an apply-to-album -
+    // re-renders EVERY affected row, not only the focused one. Without this a
+    // propagated value lands in the map but the other rows keep their cached,
+    // stale cells. Order-independent (commutative add), so the map's iteration
+    // order does not matter.
+    v.wrapping_add(m.manual.iter().fold(0u64, |a, ((k, f), val)| {
+        let field = (*f as u64).wrapping_mul(0x0100_0193);
+        let content = val
+            .bytes()
+            .fold(0u64, |b, c| b.wrapping_mul(131).wrapping_add(u64::from(c)));
+        a.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(field)
+            .wrapping_add(content)
     }))
 }
 
@@ -444,11 +459,16 @@ pub(crate) fn apply_bulk_field(s: &mut State, field: UiField) {
 /// (The applied edits ride the normal overlay/embed write + the apply generation
 /// re-indexes the Albums/Artists groupings, so navigation reflects the change.)
 pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
-    let Some(album) = s
+    // The album's identity is the opaque `album_key` the Albums view groups on, NOT
+    // the display name: two different albums can share a name ("Greatest Hits", a
+    // self-titled record, a compilation), so matching by name would bleed the edit
+    // into the other same-named album. Require a real (named) album, since "apply to
+    // album" is meaningless on a track with no album.
+    let Some(album_key) = s
         .library
         .iter()
-        .find(|t| t.audio_key == key)
-        .and_then(|t| t.album.clone())
+        .find(|t| t.audio_key == key && t.album.as_deref().is_some_and(|a| !a.trim().is_empty()))
+        .map(|t| t.album_key)
     else {
         return;
     };
@@ -469,7 +489,7 @@ pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
     let keys: Vec<u64> = s
         .library
         .iter()
-        .filter(|t| t.album.as_deref() == Some(album.as_ref()))
+        .filter(|t| t.album_key == album_key)
         .map(|t| t.audio_key)
         .collect();
     for k in keys {
@@ -488,9 +508,11 @@ fn album_apply_button(p: &Palette, key: u64, field: UiField, album_count: usize)
         // meaning. The button's key exists only when the real button does.
         return el();
     }
+    let tip = t!("metadata.applyToAlbum", count => album_count).to_string();
     el().key(bkey)
         .role("button")
-        .label(t!("metadata.applyToAlbum", count => album_count).to_string())
+        .label(tip.clone())
+        .help(tip)
         .focusable(true)
         .w(24.0)
         .h(24.0)
@@ -1162,6 +1184,9 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
         .min_w(0.0)
         .py(space::SM)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        // The open row keeps a faint persistent tint so the detail you are editing
+        // stays visually anchored to its row; hover still adds a touch on top.
+        .fill(p.fg.alpha(if expanded { 0.04 } else { 0.0 }))
         .hover(p.fg.alpha(0.03))
         .child(
             row()
@@ -1179,12 +1204,19 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
             .pb(space::XS);
         // How many tracks share this album, so each field can offer an
         // "apply to the whole album" action (shown only for a multi-track album).
-        let album_count = track.album.as_deref().map_or(0, |a| {
-            s.library
-                .iter()
-                .filter(|t| t.album.as_deref() == Some(a))
-                .count()
-        });
+        // Count by the opaque album_key the apply reducer propagates on, NOT the
+        // display name: two different albums can share a name, and counting by name
+        // would advertise "Apply to N tracks" for a set the edit never touches.
+        let album_count = track
+            .album
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .map_or(0, |_| {
+                s.library
+                    .iter()
+                    .filter(|t| t.album_key == track.album_key)
+                    .count()
+            });
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
             detail = detail.child(
                 row()
@@ -1973,7 +2005,22 @@ fn footer(s: &State, p: &Palette) -> El {
         .key("metadata-footer-actions")
         .center_y()
         .gap(space::LG)
-        .flex_wrap()
+        .flex_wrap();
+    // A reversible "undo everything the overlay applied" action, shown only when an
+    // overlay actually exists; it reverts every override to its scanned value and
+    // leaves the audio files alone.
+    if !s.host.metadata_overlay_is_empty() {
+        actions = actions.child(action_btn(
+            "metadata-remove-overlay",
+            Some(&icons::TRASH),
+            t!("metadata.removeOverlay.action").to_string(),
+            false,
+            true,
+            p,
+            crate::request_remove_metadata_overlay,
+        ));
+    }
+    actions = actions
         .child(dest_control(p, dest))
         .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0));
     // While a batch is in flight, offer to stop it (useful for a long embed write;
@@ -2238,6 +2285,43 @@ pub(crate) fn confirm_overlay(s: &State, p: &Palette) -> Option<El> {
         "metadata-embed-confirm",
         panel,
         crate::cancel_metadata_apply,
+    ))
+}
+
+/// The "remove the whole overlay?" confirm: reverts every applied override to its
+/// scanned value (the audio files are not touched). `None` when it is not open.
+pub(crate) fn confirm_remove_overlay(s: &State, p: &Palette) -> Option<El> {
+    if !s.metadata_mgr.confirm_remove_overlay {
+        return None;
+    }
+    let panel = dialog::card("metadata-remove-overlay-confirm", dialog::W_MD, p)
+        .child(dialog::heading(
+            t!("metadata.removeOverlay.title").to_string(),
+            Some(t!("metadata.removeOverlay.body").to_string()),
+            p,
+        ))
+        .child(dialog::footer(vec![
+            dialog::button(
+                "metadata-remove-overlay-cancel",
+                t!("metadata.removeOverlay.cancel").to_string(),
+                false,
+                true,
+                p,
+                crate::cancel_remove_metadata_overlay,
+            ),
+            dialog::button(
+                "metadata-remove-overlay-ok",
+                t!("metadata.removeOverlay.confirm").to_string(),
+                true,
+                true,
+                p,
+                crate::remove_metadata_overlay,
+            ),
+        ]));
+    Some(dialog::scrim(
+        "metadata-remove-overlay-confirm",
+        panel,
+        crate::cancel_remove_metadata_overlay,
     ))
 }
 
@@ -3279,11 +3363,16 @@ mod tests {
         use crate::metadata_manager::UiField;
         let _locale = crate::config::use_test_locale("en");
         let shift = 2 * field_bits::TITLE.trailing_zeros();
-        let mut s = open_with(vec![
+        let mut tracks = vec![
             inferred_track(1, "One", "Shared Album", field_bits::TITLE, 3 << shift),
             inferred_track(2, "Two", "Shared Album", field_bits::TITLE, 3 << shift),
             inferred_track(3, "Other", "Different Album", field_bits::TITLE, 3 << shift),
-        ]);
+        ];
+        // Album identity is album_key, not the name: tracks 1+2 are one album, 3 another.
+        tracks[0].album_key = 10;
+        tracks[1].album_key = 10;
+        tracks[2].album_key = 20;
+        let mut s = open_with(tracks);
         s.metadata_mgr
             .set_manual(1, UiField::AlbumArtist, "The Band".into());
         apply_field_to_album(&mut s, 1, UiField::AlbumArtist);
@@ -3297,6 +3386,107 @@ mod tests {
             None,
             "a different album is untouched"
         );
+    }
+
+    /// Two DIFFERENT albums that happen to share a name ("Greatest Hits" is the classic
+    /// case) are distinct album_keys and distinct Albums cards; applying a field to one
+    /// must NOT bleed into the other, even though the name string matches.
+    #[test]
+    fn apply_field_to_album_keys_on_album_key_not_the_shared_name() {
+        use crate::metadata_manager::UiField;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut tracks = vec![
+            inferred_track(1, "A1", "Greatest Hits", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "A2", "Greatest Hits", field_bits::TITLE, 3 << shift),
+            // Same NAME, a different album (different key) by someone else.
+            inferred_track(3, "B1", "Greatest Hits", field_bits::TITLE, 3 << shift),
+        ];
+        tracks[0].album_key = 10;
+        tracks[1].album_key = 10;
+        tracks[2].album_key = 99; // the other "Greatest Hits"
+        let mut s = open_with(tracks);
+        s.metadata_mgr.set_manual(1, UiField::Genre, "Jazz".into());
+        apply_field_to_album(&mut s, 1, UiField::Genre);
+        assert_eq!(
+            s.metadata_mgr.manual_value(2, UiField::Genre),
+            Some("Jazz"),
+            "the same-key album track gets it"
+        );
+        assert_eq!(
+            s.metadata_mgr.manual_value(3, UiField::Genre),
+            None,
+            "the OTHER same-named album (different key) is untouched"
+        );
+    }
+
+    /// Regression: a manual edit bumps the grid version, so the virtualizer
+    /// re-renders the affected rows instead of serving their stale cached cells.
+    /// This is what makes a propagated value (bulk / apply-to-album) actually show
+    /// on the OTHER rows, not just the focused one.
+    #[test]
+    fn a_manual_edit_bumps_the_grid_version() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        let v0 = grid_version(&s);
+        s.metadata_mgr
+            .set_manual(2, UiField::AlbumArtist, "The Band".into());
+        let v1 = grid_version(&s);
+        assert_ne!(v0, v1, "setting an override changes the grid version");
+        // A different value on the same cell bumps it again (content, not just count).
+        s.metadata_mgr
+            .set_manual(2, UiField::AlbumArtist, "Another Band".into());
+        assert_ne!(
+            v1,
+            grid_version(&s),
+            "changing the value changes the version"
+        );
+    }
+
+    /// e2e: editing album-artist to a multi-value list and applying it to the album
+    /// propagates the whole list to every track AND each track previews it (the chip
+    /// list via `field_values`), including add / remove changes.
+    #[test]
+    fn apply_to_album_album_artist_propagates_and_previews_everywhere() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Shared", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Shared", field_bits::TITLE, 3 << shift),
+            inferred_track(3, "Three", "Shared", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        // Add two album-artists on track 1, then apply to the whole album.
+        s.metadata_mgr
+            .set_manual(1, UiField::AlbumArtist, "Artist A; Artist B".into());
+        apply_field_to_album(&mut s, 1, UiField::AlbumArtist);
+        for k in [1u64, 2, 3] {
+            let track = s.library.iter().find(|t| t.audio_key == k).unwrap();
+            assert_eq!(
+                field_values(&s, k, UiField::AlbumArtist, track),
+                vec!["Artist A".to_string(), "Artist B".to_string()],
+                "track {k} previews both album-artists"
+            );
+        }
+        // Remove one (keep A), re-apply: every track updates to the shorter list.
+        s.metadata_mgr
+            .set_manual(1, UiField::AlbumArtist, "Artist A".into());
+        apply_field_to_album(&mut s, 1, UiField::AlbumArtist);
+        for k in [1u64, 2, 3] {
+            let track = s.library.iter().find(|t| t.audio_key == k).unwrap();
+            assert_eq!(
+                field_values(&s, k, UiField::AlbumArtist, track),
+                vec!["Artist A".to_string()],
+                "track {k} previews the removal"
+            );
+        }
     }
 
     /// A view that tolerates a closed modal (an inert keyed node), so a test can

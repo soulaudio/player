@@ -288,6 +288,13 @@ pub static DISC: Icon = stroke_icon!(
     r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/>"#
 );
 
+/// A shelf of records/spines standing side by side (Lucide "library"): reads as a
+/// LIBRARY / collection rather than a single album disc, for the Fix-Tags launcher.
+pub static LIBRARY: Icon = stroke_icon!(
+    "library",
+    r#"<path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/>"#
+);
+
 // --- Windows caption glyphs ------------------------------------------------
 // Drawn over the (hidden) native `_ [] X` buttons, so they're tuned to match
 // Windows 11's own symbols: a ~10 px mark with a thin, square-capped stroke

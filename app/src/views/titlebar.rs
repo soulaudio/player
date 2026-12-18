@@ -693,13 +693,12 @@ fn scan_activity(prog: &ScanProgress, anim: f32, p: &Palette, band_w: f32) -> El
         );
     }
 
-    // Determinate progress bar (medium and up).
-    if band_w >= SCAN_MED {
-        let frac = if prog.total > 0 {
-            (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    // Determinate progress bar (medium and up) - ONLY once the total is known.
+    // During discovery the total is still 0, so a determinate bar would read as a
+    // stuck, empty bar; the breathing icon above already says "working", so show
+    // nothing more until there is a real fraction to draw.
+    if band_w >= SCAN_MED && prog.total > 0 {
+        let frac = (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0);
         rowel = rowel.child(
             el().key("titlebar-scan-bar")
                 .w(SCAN_BAR_W)
@@ -715,19 +714,29 @@ fn scan_activity(prog: &ScanProgress, anim: f32, p: &Palette, band_w: f32) -> El
         );
     }
 
-    // done / total count (narrow and up).
+    // The count (narrow and up): "done / total" once the total is known, else a
+    // bare running tally of what has been discovered so far - never the confusing
+    // "0 / 0" an unknown total would print.
     if band_w >= SCAN_NARROW {
-        let count = format!(
-            "{} / {}",
-            group_thousands(prog.done),
-            group_thousands(prog.total)
-        );
-        rowel = rowel.child(
-            text(count)
-                .key("titlebar-scan-count")
-                .font(type_::LABEL.mono())
-                .color(p.text_secondary),
-        );
+        let count = if prog.total > 0 {
+            format!(
+                "{} / {}",
+                group_thousands(prog.done),
+                group_thousands(prog.total)
+            )
+        } else if prog.done > 0 {
+            group_thousands(prog.done)
+        } else {
+            String::new()
+        };
+        if !count.is_empty() {
+            rowel = rowel.child(
+                text(count)
+                    .key("titlebar-scan-count")
+                    .font(type_::LABEL.mono())
+                    .color(p.text_secondary),
+            );
+        }
     }
 
     rowel

@@ -1788,6 +1788,10 @@ struct State {
     media_last_id: Option<u32>,
     media_last_playing: bool,
     media_last_stopped: bool,
+    /// Hash of the loaded track's last-pushed title/artist/album, so a Fix-Tags edit to
+    /// the CURRENTLY playing track (same id) re-pushes its metadata to the OS session
+    /// instead of leaving the stale title until the next track.
+    media_last_meta_rev: u64,
     media_last_push: Option<std::time::Instant>,
     /// Last now-playing id / play-state reflected in the system-tray menu (its header +
     /// Play/Pause label), so a tray refresh only rebuilds the native menu on a real change.
@@ -2298,6 +2302,7 @@ impl State {
             media_last_id: None,
             media_last_playing: false,
             media_last_stopped: true,
+            media_last_meta_rev: 0,
             media_last_push: None,
             #[cfg(not(target_os = "macos"))]
             tray_last_id: None,
@@ -2453,7 +2458,7 @@ impl State {
     /// Whether a scan (a fresh source add, a rescan, a streaming fill) is in flight. While one is,
     /// the Tracks page shows its real (progressively-growing) rows rather than a cold skeleton, so
     /// the streaming partials stay visible instead of being hidden behind placeholder tiles.
-    fn tracks_scan_in_flight(&self) -> bool {
+    pub(crate) fn tracks_scan_in_flight(&self) -> bool {
         self.scan_progress.is_some() || !self.scanning_sources.is_empty()
     }
 
@@ -3502,6 +3507,14 @@ impl State {
     /// banner / universal toast / Settings warning share one scan per library
     /// change instead of re-scanning every frame. See [`needs_review_count_cache`].
     pub(crate) fn needs_review_count(&self) -> usize {
+        // A scan in flight means the library is still filling: its partial, not-yet-
+        // resolved rows would flag a jarring and WRONG "needs review" count, so hold
+        // the badge at 0 until the scan settles. The real count is computed on the
+        // completed library's fingerprint right after (this early return skips the
+        // cache, so the stale pre-scan value is never served either).
+        if self.tracks_scan_in_flight() {
+            return 0;
+        }
         let fp = self.library_fingerprint();
         if let Some((cfp, n)) = self.needs_review_count_cache.borrow().as_ref()
             && *cfp == fp
@@ -6114,6 +6127,12 @@ pub(crate) fn close_dropdown(s: &mut State) {
 /// the slice reset its filters + rebuild the review candidates from the live
 /// library. The Library "N tracks need metadata" banner's one entry point.
 pub(crate) fn open_metadata_manager(s: &mut State) {
+    // The Manager edits the live library; while a scan is filling it, the rows are
+    // partial and an apply would race the scan, so the launcher is disabled and
+    // this is a no-op until the scan settles.
+    if s.tracks_scan_in_flight() {
+        return;
+    }
     s.metadata_search = rune::TextEdit::new("");
     s.metadata_mgr.show(&s.library);
     // Open on the review tab when the scanner has flagged something; otherwise
@@ -6195,10 +6214,32 @@ fn spawn_metadata_apply(s: &mut State) {
         edits = filter_fill_only(edits, &s.library);
     }
     if edits.is_empty() {
+        // Under Fill-empty, the batch can legitimately empty out (every accepted field
+        // is already populated). The Apply button was enabled on the PRE-filter count,
+        // so a silent return reads as a dead button: surface a "nothing to fill" result
+        // instead of doing nothing visible.
+        if s.metadata_fill_only {
+            s.metadata_mgr.apply_notice = Some(metadata_manager::ApplyNotice::Applied {
+                applied: 0,
+                failed: 0,
+            });
+        }
         return;
     }
     let dest = s.metadata_mgr.dest;
     let keep_backup = s.metadata_embed_backup;
+    // The (track, field) pairs THIS batch writes, snapshotted before the edits move to
+    // the worker: finish_apply removes exactly these on success, so an edit the user
+    // makes while the apply runs (not in this set) is never wiped.
+    let applied_pairs: Vec<(u64, metadata_manager::UiField)> = edits
+        .iter()
+        .flat_map(|e| {
+            let key = e.audio_key;
+            e.fields
+                .iter()
+                .map(move |(mf, _)| (key, metadata_manager::UiField::from_meta_field(*mf)))
+        })
+        .collect();
     s.metadata_mgr.applying = true;
     // Clear any stale toast from a previous apply so only this run's result shows.
     s.metadata_mgr.apply_notice = None;
@@ -6211,10 +6252,15 @@ fn spawn_metadata_apply(s: &mut State) {
         Some(handle) => {
             let host = s.host.clone();
             std::thread::spawn(move || {
-                let result =
-                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
+                // Guard the worker: finish_apply is the ONLY place that clears
+                // `applying`, so a panic here (e.g. a poisoned lock) would otherwise
+                // strand the Manager busy forever. Fold a synthetic error instead.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    host.apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel)
+                }))
+                .unwrap_or_else(|_| Err(std::io::Error::other("the metadata write panicked")));
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
-                    finish_apply(s, result);
+                    finish_apply(s, result, &applied_pairs);
                 });
             });
         }
@@ -6222,7 +6268,7 @@ fn spawn_metadata_apply(s: &mut State) {
             let result =
                 s.host
                     .apply_metadata_edits_cancellable(&edits, dest, keep_backup, &cancel);
-            finish_apply(s, result);
+            finish_apply(s, result, &applied_pairs);
         }
     }
 }
@@ -6233,7 +6279,11 @@ fn spawn_metadata_apply(s: &mut State) {
 /// out of it (an overlay edit shows up on the very next `views_by`; an embed
 /// rescan has already refreshed the projection host-side). On a hard failure
 /// there is no report, so the panel clears and only the error toast remains.
-pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) {
+pub(crate) fn finish_apply(
+    s: &mut State,
+    result: std::io::Result<WriteReport>,
+    applied_pairs: &[(u64, metadata_manager::UiField)],
+) {
     s.metadata_mgr.applying = false;
     s.metadata_mgr.apply_notice = Some(match &result {
         Ok(report) => metadata_manager::ApplyNotice::Applied {
@@ -6250,12 +6300,54 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
     s.metadata_mgr.last_report = result.ok();
     if wrote {
         s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
-        // The free-form manual edits have been written; drop them so they are not
-        // re-applied and the Apply count returns to the accepted-guess total.
-        s.metadata_mgr.clear_manual();
+        // Drop the written edits ONLY when the whole batch landed: the embed backend
+        // returns Ok even when some tracks are in `report.failed`, and a mid-batch
+        // Cancel leaves the rest unwritten (and absent from `failed`). The report
+        // exposes failed keys but not applied keys, so on any failure/cancel we keep
+        // every edit for a retry (re-applying a written track is idempotent). The
+        // overlay dest never fails or cancels, so a pure-overlay apply always clears.
+        let cancelled = s.metadata_cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let fully_applied = s
+            .metadata_mgr
+            .last_report
+            .as_ref()
+            .is_none_or(|r| r.failed.is_empty());
+        if fully_applied && !cancelled {
+            // Remove ONLY the pairs this batch wrote, keeping any edit the user made
+            // after the apply started (never in the batch, so never written).
+            s.metadata_mgr.clear_applied(applied_pairs);
+        }
     }
     // Refetch the library so applied overrides show and rebuild the review
     // session so applied tracks drop out of it.
+    s.library = s.host.views_by(s.sort_axis);
+    s.metadata_mgr.rebuild(&s.library);
+}
+
+/// Open the "remove the whole overlay?" confirm. A no-op when there is no overlay
+/// to remove (the launcher button only shows then anyway).
+pub(crate) fn request_remove_metadata_overlay(s: &mut State) {
+    if !s.host.metadata_overlay_is_empty() {
+        s.metadata_mgr.confirm_remove_overlay = true;
+    }
+}
+
+/// Dismiss the remove-overlay confirm without removing anything.
+pub(crate) fn cancel_remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+}
+
+/// Remove the ENTIRE reversible overlay (revert every override to its scanned
+/// value) and refresh the library the same way an Apply does. The audio files are
+/// untouched - an embed write stays in the files with its `.bak`.
+pub(crate) fn remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+    let removed = s.host.clear_metadata_overlay().unwrap_or(0);
+    if removed == 0 {
+        return;
+    }
+    s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+    s.metadata_mgr.last_report = None;
     s.library = s.host.views_by(s.sort_axis);
     s.metadata_mgr.rebuild(&s.library);
 }
@@ -6825,6 +6917,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // files" confirm above it (Embed/Both destinations draw over the modal).
     overlays.extend(views::metadata::overlay(s, &p, cx, scale));
     overlays.extend(views::metadata::confirm_overlay(s, &p));
+    overlays.extend(views::metadata::confirm_remove_overlay(s, &p));
     // The genre multi-select popover, anchored to whichever "+ Add Genre" is open
     // (mounted at root so it escapes the modal's scroll clip).
     overlays.extend(views::metadata::genre_combo_overlay(s, &p));
@@ -7448,15 +7541,27 @@ fn feed_media_session(s: &mut State) {
     // status. `now_playing_id.is_none()` alone misses it, because Stop leaves
     // the track loaded.
     let stopped_now = s.now_playing_id.is_none() || s.play_state == PlayState::Stopped;
+    // Hash the loaded track's displayed title/artist/album so a Fix-Tags edit to the
+    // currently-playing track (same id) re-pushes its metadata to the OS session.
+    let cur_meta_rev = s.now_playing_id.and_then(|id| s.track(id)).map_or(0, |t| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.title.hash(&mut h);
+        t.artist.hash(&mut h);
+        t.album.hash(&mut h);
+        h.finish()
+    });
     let prev = media_session::Snapshot {
         id: s.media_last_id,
         playing: s.media_last_playing,
         stopped: s.media_last_stopped,
+        meta_rev: s.media_last_meta_rev,
     };
     let cur = media_session::Snapshot {
         id: s.now_playing_id,
         playing: s.playing,
         stopped: stopped_now,
+        meta_rev: cur_meta_rev,
     };
     let since = s
         .media_last_push
@@ -7485,6 +7590,7 @@ fn feed_media_session(s: &mut State) {
     s.media_last_id = s.now_playing_id;
     s.media_last_playing = s.playing;
     s.media_last_stopped = stopped_now;
+    s.media_last_meta_rev = cur_meta_rev;
 }
 
 /// The window's native handle as an `isize` (Windows HWND) for the media session's
@@ -7772,6 +7878,20 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut 
         // still closes an open overlay first; Backspace is consumed by a focused text field
         // before it reaches here, so it only steps back when not typing.
         A::Back => go_back(s),
+        // Undo / redo the Fix-Tags Manager's pending edits, only while it is open
+        // (a no-op key everywhere else). A focused cell editor consumes the key for
+        // its own text undo before this is reached, so it steps the edit history
+        // only when not typing in a cell.
+        A::ManagerUndo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.undo();
+            }
+        }
+        A::ManagerRedo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.redo();
+            }
+        }
     }
 }
 

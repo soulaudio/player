@@ -1639,7 +1639,20 @@ fn switch_row(
 fn keyboard_settings(s: &State, p: &Palette) -> El {
     let platform = rune::KeyPlatform::current();
     let mut list = card("settings-keyboard-card", p);
+    // The actions are ordered by category; a heading leads each group so, e.g., the
+    // Manager's Undo / Redo sit under their own "Metadata Manager" section.
+    let mut cat: Option<crate::shortcuts::ShortcutCategory> = None;
     for action in crate::shortcuts::ShortcutAction::ALL {
+        if cat != Some(action.category()) {
+            cat = Some(action.category());
+            list = list.child(
+                text(t!(action.category().label_key()).to_string())
+                    .key(format!("kbd-section-{}", action.category().label_key()))
+                    .font(type_::LABEL)
+                    .color(p.text_secondary)
+                    .pt(space::MD),
+            );
+        }
         let capturing = s.kbd_capturing == Some(action);
         // One pill per bound chord. An action can hold several (for example Back is Escape
         // and Backspace); each pill shows its label, and, when the action has more than one,
@@ -1727,12 +1740,22 @@ fn keyboard_settings(s: &State, p: &Palette) -> El {
             );
         }
         list = list.child(
+            // Wrap rather than justify_between: a grow spacer pushes the chord
+            // pills to the trailing edge on one line, but when the label + pills
+            // don't fit (a long locale, two redo pills) the pills wrap below the
+            // label instead of running off the card edge.
             row()
                 .key(format!("kbd-row-{}", action.id()))
                 .center_y()
-                .justify_between()
+                .gap(space::SM)
+                .flex_wrap()
                 .py(space::SM)
                 .child(text(t!(action.label_key()).to_string()).color(p.fg))
+                .child(
+                    el().key(format!("kbd-row-spacer-{}", action.id()))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(right),
         );
     }

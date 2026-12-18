@@ -325,12 +325,21 @@ fn toggle_settings(s: &mut State) {
 /// still need review (`State::needs_review_count`). The single ambient signal,
 /// replacing the old Library banner / toast / Settings-card indicators.
 fn metadata_button(s: &State, p: &Palette) -> El {
+    // While a scan is filling the library, the Manager works on partial rows and an
+    // apply would race the scan, so the launcher is disabled (dimmed, inert, no
+    // badge) with a tooltip explaining why.
+    let scanning = s.tracks_scan_in_flight();
     let count = s.needs_review_count();
+    let tint = if scanning {
+        p.text_secondary.alpha(fx::DISABLED)
+    } else {
+        p.text_secondary
+    };
     let mut inner = row()
         .center_y()
         .gap(space::XXS)
-        .child(icon(&icons::DISC, 16.0).color(p.text_secondary));
-    if count > 0 {
+        .child(icon(&icons::LIBRARY, 16.0).color(tint));
+    if count > 0 && !scanning {
         // A small presence dot, no number: the badge just means "there's
         // something to review"; the exact count lives in the Manager's summary.
         inner = inner.child(
@@ -341,18 +350,30 @@ fn metadata_button(s: &State, p: &Palette) -> El {
                 .fill(p.accent),
         );
     }
-    el().key("sidebar-metadata")
+    let tip = if scanning {
+        t!("metadata.scanningDisabled").to_string()
+    } else {
+        t!("metadata.title").to_string()
+    };
+    let btn = el()
+        .key("sidebar-metadata")
         .role("button")
-        .label(t!("metadata.title").to_string())
-        .help(t!("metadata.title").to_string())
-        .focusable(true)
+        .label(tip.clone())
+        .help(tip)
         .padding(space::SNUG)
         .radius(radius::MD)
-        .cursor(Cursor::Pointer)
-        .hover(p.fg.alpha(fx::HOVER))
-        .press(p.fg.alpha(fx::PRESS))
-        .on_press(|s: &mut State| crate::open_metadata_manager(s))
-        .child(inner)
+        .child(inner);
+    if scanning {
+        // Inert: no press handler (so a click can't open a partial Manager), not
+        // focusable, no pointer cursor - reads as "unavailable until the scan ends".
+        btn
+    } else {
+        btn.focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(fx::HOVER))
+            .press(p.fg.alpha(fx::PRESS))
+            .on_press(|s: &mut State| crate::open_metadata_manager(s))
+    }
 }
 
 /// The bottom footer (old app's `SettingsFooter`): a Settings gear on the left,

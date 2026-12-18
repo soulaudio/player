@@ -2453,7 +2453,7 @@ impl State {
     /// Whether a scan (a fresh source add, a rescan, a streaming fill) is in flight. While one is,
     /// the Tracks page shows its real (progressively-growing) rows rather than a cold skeleton, so
     /// the streaming partials stay visible instead of being hidden behind placeholder tiles.
-    fn tracks_scan_in_flight(&self) -> bool {
+    pub(crate) fn tracks_scan_in_flight(&self) -> bool {
         self.scan_progress.is_some() || !self.scanning_sources.is_empty()
     }
 
@@ -6122,6 +6122,12 @@ pub(crate) fn close_dropdown(s: &mut State) {
 /// the slice reset its filters + rebuild the review candidates from the live
 /// library. The Library "N tracks need metadata" banner's one entry point.
 pub(crate) fn open_metadata_manager(s: &mut State) {
+    // The Manager edits the live library; while a scan is filling it, the rows are
+    // partial and an apply would race the scan, so the launcher is disabled and
+    // this is a no-op until the scan settles.
+    if s.tracks_scan_in_flight() {
+        return;
+    }
     s.metadata_search = rune::TextEdit::new("");
     s.metadata_mgr.show(&s.library);
     // Open on the review tab when the scanner has flagged something; otherwise
@@ -6264,6 +6270,34 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
     }
     // Refetch the library so applied overrides show and rebuild the review
     // session so applied tracks drop out of it.
+    s.library = s.host.views_by(s.sort_axis);
+    s.metadata_mgr.rebuild(&s.library);
+}
+
+/// Open the "remove the whole overlay?" confirm. A no-op when there is no overlay
+/// to remove (the launcher button only shows then anyway).
+pub(crate) fn request_remove_metadata_overlay(s: &mut State) {
+    if !s.host.metadata_overlay_is_empty() {
+        s.metadata_mgr.confirm_remove_overlay = true;
+    }
+}
+
+/// Dismiss the remove-overlay confirm without removing anything.
+pub(crate) fn cancel_remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+}
+
+/// Remove the ENTIRE reversible overlay (revert every override to its scanned
+/// value) and refresh the library the same way an Apply does. The audio files are
+/// untouched - an embed write stays in the files with its `.bak`.
+pub(crate) fn remove_metadata_overlay(s: &mut State) {
+    s.metadata_mgr.confirm_remove_overlay = false;
+    let removed = s.host.clear_metadata_overlay().unwrap_or(0);
+    if removed == 0 {
+        return;
+    }
+    s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
+    s.metadata_mgr.last_report = None;
     s.library = s.host.views_by(s.sort_axis);
     s.metadata_mgr.rebuild(&s.library);
 }
@@ -6833,6 +6867,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // files" confirm above it (Embed/Both destinations draw over the modal).
     overlays.extend(views::metadata::overlay(s, &p, cx, scale));
     overlays.extend(views::metadata::confirm_overlay(s, &p));
+    overlays.extend(views::metadata::confirm_remove_overlay(s, &p));
     // The genre multi-select popover, anchored to whichever "+ Add Genre" is open
     // (mounted at root so it escapes the modal's scroll clip).
     overlays.extend(views::metadata::genre_combo_overlay(s, &p));

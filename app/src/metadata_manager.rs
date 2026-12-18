@@ -374,6 +374,8 @@ pub(crate) struct MetadataManager {
     /// user's audio files) until the user confirms. `Overlay` is reversible and
     /// skips it.
     pub(crate) confirm_embed: bool,
+    /// True while the "remove the whole overlay?" confirm is open.
+    pub(crate) confirm_remove_overlay: bool,
     /// The transient outcome of the last Apply, surfaced as a toast (see
     /// [`ApplyNotice`]); `None` once dismissed or before the first Apply.
     pub(crate) apply_notice: Option<ApplyNotice>,
@@ -433,6 +435,7 @@ impl Default for MetadataManager {
             dirty: false,
             applying: false,
             confirm_embed: false,
+            confirm_remove_overlay: false,
             apply_notice: None,
             open: false,
             conf_filter: ConfFilter::All,

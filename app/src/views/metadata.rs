@@ -1993,7 +1993,22 @@ fn footer(s: &State, p: &Palette) -> El {
         .key("metadata-footer-actions")
         .center_y()
         .gap(space::LG)
-        .flex_wrap()
+        .flex_wrap();
+    // A reversible "undo everything the overlay applied" action, shown only when an
+    // overlay actually exists; it reverts every override to its scanned value and
+    // leaves the audio files alone.
+    if !s.host.metadata_overlay_is_empty() {
+        actions = actions.child(action_btn(
+            "metadata-remove-overlay",
+            Some(&icons::TRASH),
+            t!("metadata.removeOverlay.action").to_string(),
+            false,
+            true,
+            p,
+            crate::request_remove_metadata_overlay,
+        ));
+    }
+    actions = actions
         .child(dest_control(p, dest))
         .child(el().key("metadata-footer-spacer").grow(1.0).min_w(0.0));
     // While a batch is in flight, offer to stop it (useful for a long embed write;
@@ -2258,6 +2273,43 @@ pub(crate) fn confirm_overlay(s: &State, p: &Palette) -> Option<El> {
         "metadata-embed-confirm",
         panel,
         crate::cancel_metadata_apply,
+    ))
+}
+
+/// The "remove the whole overlay?" confirm: reverts every applied override to its
+/// scanned value (the audio files are not touched). `None` when it is not open.
+pub(crate) fn confirm_remove_overlay(s: &State, p: &Palette) -> Option<El> {
+    if !s.metadata_mgr.confirm_remove_overlay {
+        return None;
+    }
+    let panel = dialog::card("metadata-remove-overlay-confirm", dialog::W_MD, p)
+        .child(dialog::heading(
+            t!("metadata.removeOverlay.title").to_string(),
+            Some(t!("metadata.removeOverlay.body").to_string()),
+            p,
+        ))
+        .child(dialog::footer(vec![
+            dialog::button(
+                "metadata-remove-overlay-cancel",
+                t!("metadata.removeOverlay.cancel").to_string(),
+                false,
+                true,
+                p,
+                crate::cancel_remove_metadata_overlay,
+            ),
+            dialog::button(
+                "metadata-remove-overlay-ok",
+                t!("metadata.removeOverlay.confirm").to_string(),
+                true,
+                true,
+                p,
+                crate::remove_metadata_overlay,
+            ),
+        ]));
+    Some(dialog::scrim(
+        "metadata-remove-overlay-confirm",
+        panel,
+        crate::cancel_remove_metadata_overlay,
     ))
 }
 

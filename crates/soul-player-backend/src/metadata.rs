@@ -212,6 +212,18 @@ impl OverlayStore {
         self.map.get(&audio_key)
     }
 
+    /// Drop EVERY override and rewrite the (now empty) sidecar, reverting all tracks
+    /// to their scanned values. The reversible counterpart to Apply. Returns the
+    /// number of tracks that had overrides.
+    pub fn clear(&mut self) -> io::Result<usize> {
+        let n = self.map.len();
+        if n > 0 {
+            self.map.clear();
+            self.persist()?;
+        }
+        Ok(n)
+    }
+
     /// Rewrite the sidecar from the current state, atomically (temp file + rename),
     /// so a reader always sees either the complete old file or the complete new
     /// one. A no-op for a dirless store. Best-effort directory creation.
@@ -937,6 +949,39 @@ mod tests {
         assert!(
             OverlayStore::load(&dir).is_empty(),
             "the reverted store is empty on disk"
+        );
+    }
+
+    /// `clear` drops every override, persists the empty state, and reports how many
+    /// tracks it reverted; clearing an empty overlay is a no-op returning 0.
+    #[test]
+    fn clear_removes_the_whole_overlay_and_persists_empty() {
+        let dir = tmpdir("clear");
+        let mut s = OverlayStore::load(&dir);
+        s.apply(&[
+            TrackEdit {
+                audio_key: 1,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Artist, Some("A".to_owned()))],
+            },
+            TrackEdit {
+                audio_key: 2,
+                path: PathBuf::new(),
+                fields: vec![(MetaField::Album, Some("Al".to_owned()))],
+            },
+        ])
+        .unwrap();
+        assert!(!s.is_empty());
+        assert_eq!(s.clear().unwrap(), 2, "two tracks had overrides");
+        assert!(s.is_empty());
+        assert!(
+            OverlayStore::load(&dir).is_empty(),
+            "the cleared state persisted to disk"
+        );
+        assert_eq!(
+            s.clear().unwrap(),
+            0,
+            "clearing an empty overlay is a no-op"
         );
     }
 

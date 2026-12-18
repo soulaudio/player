@@ -3928,6 +3928,26 @@ impl PlayerHandle {
         overlay.apply(edits)
     }
 
+    /// Remove the ENTIRE reversible overlay, reverting every overridden track to its
+    /// scanned value, and rewrite the (now empty) sidecar. The next
+    /// [`views_by`](Self::views_by) reflects it with no library rebuild. Returns the
+    /// number of tracks that had overrides (`0` = nothing to remove). Does NOT touch
+    /// embedded tags (those live in the files, with their `.bak`).
+    pub fn clear_metadata_overlay(&self) -> std::io::Result<usize> {
+        self.inner.metadata.lock().expect("metadata mutex").clear()
+    }
+
+    /// Whether the reversible metadata overlay holds any overrides, so the UI can
+    /// offer "Remove overlay" only when there is one to remove.
+    #[must_use]
+    pub fn metadata_overlay_is_empty(&self) -> bool {
+        self.inner
+            .metadata
+            .lock()
+            .expect("metadata mutex")
+            .is_empty()
+    }
+
     /// Stamp `edits` into their files via the verified [`EmbedWriter`], then rescan
     /// the affected roots so the new embedded tags are re-read. See
     /// [`apply_metadata_edits`](Self::apply_metadata_edits).

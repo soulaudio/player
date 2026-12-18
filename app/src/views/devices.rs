@@ -12,8 +12,8 @@ use rune::{Align, Cursor, El, Icon, ScrollSpec, col, el, icon, row, text};
 
 use crate::State;
 use crate::devices::{
-    ConnectedDevice, DeviceTab, FirmwareCheck, FirmwareUpdate, FlashProgress, FlashState,
-    ImportProgress, ImportState, ImportSummary,
+    ConnectedDevice, DeviceTab, DiffState, FirmwareCheck, FirmwareUpdate, FlashProgress,
+    FlashState, ImportDiff, ImportProgress, ImportState, ImportSummary,
 };
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -313,6 +313,7 @@ fn import_manage(s: &State, p: &Palette) -> El {
     if let Some(meter) = capacity_meter(s, p) {
         body = body.child(meter);
     }
+    body = body.child(sync_preview(&s.import_diff, p));
 
     body.child(list).child(dialog::button(
         "device-import-dsp",
@@ -322,6 +323,70 @@ fn import_manage(s: &State, p: &Palette) -> El {
         p,
         |_s: &mut State| {},
     ))
+}
+
+/// The device sync preview: a "Check device" button plus a line showing how much of the
+/// selection is new versus already on the device. Non-destructive (it only stats the
+/// device); it answers "what will actually copy?" before the user commits, and the
+/// resumable import then skips what is already there.
+fn sync_preview(diff: &DiffState, p: &Palette) -> El {
+    let checking = matches!(diff, DiffState::Checking);
+    let status = match diff {
+        DiffState::Idle => {
+            text("Check what is already on the device before importing.".to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+        }
+        DiffState::Checking => text("Checking device…".to_string())
+            .font(type_::CAPTION)
+            .color(p.text_secondary),
+        DiffState::Ready(d) => sync_result_line(d, p),
+        DiffState::Failed(e) => text(e.clone()).font(type_::CAPTION).color(p.danger),
+    };
+    row()
+        .center_y()
+        .gap(space::MD)
+        .flex_wrap()
+        .child(dialog::button(
+            "device-import-diff",
+            if checking {
+                "Checking…".to_string()
+            } else {
+                "Check device".to_string()
+            },
+            false,
+            !checking,
+            p,
+            |s: &mut State| crate::devices::compute_import_diff(s),
+        ))
+        .child(status.grow(1.0).wrap())
+}
+
+/// The computed sync line: "N new (~bytes), M already on device", so the user sees how
+/// much the import will actually transfer versus skip.
+fn sync_result_line(d: &ImportDiff, p: &Palette) -> El {
+    let msg = if d.new_files == 0 {
+        format!(
+            "All {} files already on the device; nothing to copy",
+            d.present_files
+        )
+    } else {
+        format!(
+            "{} new (~{}), {} already on the device",
+            d.new_files,
+            format_bytes(d.new_bytes),
+            d.present_files
+        )
+    };
+    let color = if d.new_files == 0 {
+        p.online
+    } else {
+        p.text_secondary
+    };
+    text(msg)
+        .key("device-import-diff-result")
+        .font(type_::CAPTION)
+        .color(color)
 }
 
 /// A scrollable, height-capped checklist column (album or artist rows), so the dialog

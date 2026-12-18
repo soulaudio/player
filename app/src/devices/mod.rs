@@ -22,7 +22,7 @@ use crate::State;
 mod import;
 mod registry;
 
-pub(crate) use import::{ImportProgress, ImportSummary};
+pub(crate) use import::{ImportDiff, ImportProgress, ImportSummary};
 pub(crate) use registry::DeviceKind;
 pub(crate) use soul_player_host::firmware_flash::{self, FlashProgress};
 pub(crate) use soul_player_host::firmware_update::FirmwareUpdate;
@@ -82,6 +82,22 @@ impl ImportState {
     pub(crate) fn is_running(&self) -> bool {
         matches!(self, ImportState::Running(_))
     }
+}
+
+/// The device sync-preview (diff) state for the dialog. Lives on `State.import_diff`.
+/// Non-destructive: computing it only stats the device. Reset to `Idle` when the
+/// selection changes, so a stale preview never misleads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum DiffState {
+    /// Not computed (or invalidated by a selection change).
+    #[default]
+    Idle,
+    /// A device check is running in the background.
+    Checking,
+    /// The check finished: how much of the selection is new vs already present.
+    Ready(ImportDiff),
+    /// The check failed, with a reason for the dialog.
+    Failed(String),
 }
 
 /// Which tab of the device dialog is showing: read-only diagnostics, or the
@@ -291,36 +307,22 @@ pub(crate) fn flash_firmware(s: &mut State, asset_url: String) {
     });
 }
 
-/// Import the albums selected in `State.import_selection` from the player's own library
-/// onto the connected device's (writable) drive over USB, off-thread, streaming
-/// [`ImportProgress`] into `State.import` (mirrors [`flash_firmware`]). The device's
-/// drive is found automatically from the storage size it reports (the device appears as
-/// a normal USB drive, firmware WRITE(10), #102). A no-op when nothing is connected or
-/// an import is already running.
-pub(crate) fn import_library(s: &mut State) {
-    if matches!(s.import, ImportState::Running(_)) {
-        return;
-    }
+/// Resolve the device's drive and the selected albums' local track sources, shared by
+/// [`import_library`] and [`compute_import_diff`]. `Err` carries a dialog-ready reason
+/// (nothing selected or connected, the drive not found, or no local files to import).
+/// The device's own drive is picked from the storage size it reports over the vendor
+/// protocol, so an unrelated USB stick or the debug probe's drive is never written to.
+fn gather_import(s: &State) -> Result<(std::path::PathBuf, Vec<import::TrackSource>), String> {
     if s.import_selection.is_empty() {
-        s.import = ImportState::Failed("select at least one album to import".to_owned());
-        return;
+        return Err("select at least one album to import".to_owned());
     }
-    // The device reports its SD capacity over the vendor protocol; use it to pick the
-    // device's own drive out of any other removable media (an unrelated USB stick, the
-    // debug probe's drive).
     let total = match s.devices.connected() {
         Some(dev) => dev.report.storage.map_or(0, |st| st.total_bytes),
-        None => return,
+        None => return Err("no device connected".to_owned()),
     };
-    let Some(dest) = soul_player_host::hardware::find_device_drive(total) else {
-        s.import = ImportState::Failed(
-            "couldn't find the device's drive; is it mounted as a USB drive?".to_owned(),
-        );
-        return;
-    };
-    let Some(ah) = s.app_handle.clone() else {
-        return;
-    };
+    let dest = soul_player_host::hardware::find_device_drive(total).ok_or_else(|| {
+        "couldn't find the device's drive; is it mounted as a USB drive?".to_owned()
+    })?;
 
     // Gather the selected albums' tracks from the library, then resolve each to its
     // source file path (remote-only tracks resolve to `None` and are skipped).
@@ -342,10 +344,63 @@ pub(crate) fn import_library(s: &mut State) {
         })
         .collect();
     if tracks.is_empty() {
-        s.import =
-            ImportState::Failed("the selected albums have no local files to import".to_owned());
+        return Err("the selected albums have no local files to import".to_owned());
+    }
+    Ok((dest, tracks))
+}
+
+/// Compute the device sync preview for the current selection (how much is new vs already
+/// on the device), off-thread, into `State.import_diff`. Non-destructive: it only stats
+/// the device, never writes or deletes, and uses the same size check the import's skip
+/// uses, so the preview matches what [`import_library`] would actually copy. A no-op
+/// while a check is already running.
+pub(crate) fn compute_import_diff(s: &mut State) {
+    if matches!(s.import_diff, DiffState::Checking) {
         return;
     }
+    let (dest, tracks) = match gather_import(s) {
+        Ok(v) => v,
+        Err(e) => {
+            s.import_diff = DiffState::Failed(e);
+            return;
+        }
+    };
+    let Some(ah) = s.app_handle.clone() else {
+        return;
+    };
+    s.import_diff = DiffState::Checking;
+    std::thread::spawn(move || {
+        let items = import::plan_tracks(&tracks, &dest);
+        let diff = import::diff_items(&items);
+        ah.update(move |s: &mut State, _tx: &mut Tx| {
+            // Ignore a result whose selection changed out from under it (reset to Idle).
+            if matches!(s.import_diff, DiffState::Checking) {
+                s.import_diff = DiffState::Ready(diff);
+            }
+        });
+    });
+}
+
+/// Import the albums selected in `State.import_selection` from the player's own library
+/// onto the connected device's (writable) drive over USB, off-thread, streaming
+/// [`ImportProgress`] into `State.import` (mirrors [`flash_firmware`]). The device's
+/// drive is found automatically from the storage size it reports (the device appears as
+/// a normal USB drive, firmware WRITE(10), #102). A no-op when nothing is connected or
+/// an import is already running.
+pub(crate) fn import_library(s: &mut State) {
+    if matches!(s.import, ImportState::Running(_)) {
+        return;
+    }
+    let (dest, tracks) = match gather_import(s) {
+        Ok(v) => v,
+        Err(e) => {
+            s.import = ImportState::Failed(e);
+            return;
+        }
+    };
+    let Some(ah) = s.app_handle.clone() else {
+        return;
+    };
 
     s.import = ImportState::Running(ImportProgress::Scanning);
     std::thread::spawn(move || {
@@ -527,6 +582,7 @@ pub(crate) fn toggle_import_album(s: &mut State, album_key: u32) {
     if !s.import_selection.remove(&album_key) {
         s.import_selection.insert(album_key);
     }
+    s.import_diff = DiffState::Idle; // the preview no longer matches the selection
 }
 
 /// Add or remove a set of albums (by key) from the import selection. Used by the
@@ -540,6 +596,7 @@ pub(crate) fn set_import_albums(s: &mut State, keys: &[u32], selected: bool) {
             s.import_selection.remove(&key);
         }
     }
+    s.import_diff = DiffState::Idle; // the preview no longer matches the selection
 }
 
 /// Close the device dialog and refresh its state: reset the transient flash + tab to
@@ -553,6 +610,7 @@ pub(crate) fn close_device_dialog(s: &mut State) {
     s.import_selection.clear();
     s.import_search = rune::TextEdit::new("");
     s.import_axis = ImportAxis::default();
+    s.import_diff = DiffState::Idle;
     check_update(s);
 }
 

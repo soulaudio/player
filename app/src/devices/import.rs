@@ -33,6 +33,44 @@ pub(crate) struct ImportSummary {
     pub(crate) bytes: u64,
 }
 
+/// A pre-import comparison of a planned copy list against what is already on the
+/// device: how much is new (would be copied) versus already present (would be skipped).
+/// Non-destructive: it only stats, never deletes, and uses the SAME size check
+/// `copy_items` uses to skip, so the preview matches what the import will actually do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImportDiff {
+    /// Files not yet on the device (or present at a different size): would be copied.
+    pub(crate) new_files: usize,
+    /// Bytes those new files would transfer.
+    pub(crate) new_bytes: u64,
+    /// Files already on the device at the right size: would be skipped.
+    pub(crate) present_files: usize,
+    /// Bytes already on the device (would be skipped).
+    pub(crate) present_bytes: u64,
+}
+
+/// Classify a planned copy list against the device without copying: each item is
+/// "present" when its destination already holds a file of the same source size (the
+/// rule [`copy_items`] uses to skip on a resume), else "new". Stats only, so a temp
+/// tree exercises it; never writes or deletes. A source that has vanished is ignored.
+pub(crate) fn diff_items(items: &[CopyItem]) -> ImportDiff {
+    let mut d = ImportDiff::default();
+    for item in items {
+        let Ok(meta) = std::fs::metadata(&item.src) else {
+            continue;
+        };
+        let src_len = meta.len();
+        if std::fs::metadata(&item.dest).map(|m| m.len()).ok() == Some(src_len) {
+            d.present_files += 1;
+            d.present_bytes += src_len;
+        } else {
+            d.new_files += 1;
+            d.new_bytes += src_len;
+        }
+    }
+    d
+}
+
 /// Progress of an import, streamed to the dialog over an mpsc channel (mirrors the
 /// firmware flash's `FlashProgress`). `Copying` carries both a file count (for a human
 /// "12 / 48 files" line) and a byte count (for a smooth determinate bar), since files
@@ -361,6 +399,49 @@ fn find_cover(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && is_cover(p))
 }
 
+/// The device-relative path (forward slashes, root-relative) where [`plan_tracks`]
+/// places a track: `{Artist}/{Album}/{filename}`, sanitized for FAT the same way. Used
+/// to write playlist entries that point at the imported files. `None` if the source has
+/// no usable file name. Keep the layout in sync with [`plan_tracks`].
+pub(crate) fn device_rel_path(t: &TrackSource) -> Option<String> {
+    let name = t.src.file_name()?.to_str()?;
+    Some(format!(
+        "{}/{}/{}",
+        sanitize(t.artist.as_deref(), "Unknown Artist"),
+        sanitize(t.album.as_deref(), "Unknown Album"),
+        name
+    ))
+}
+
+/// One entry in a device playlist: the track's device-relative path plus the `#EXTINF`
+/// metadata (duration in whole seconds, `-1` when unknown, and `Artist - Title`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct M3uEntry {
+    /// Root-relative, forward-slash path to the imported track.
+    pub(crate) rel_path: String,
+    /// Track length in whole seconds, or `-1` when unknown.
+    pub(crate) duration_secs: i64,
+    /// Track artist, for the `#EXTINF` display line.
+    pub(crate) artist: String,
+    /// Track title, for the `#EXTINF` display line.
+    pub(crate) title: String,
+}
+
+/// Render an Extended M3U (`.m3u8`, UTF-8) playlist: an `#EXTM3U` header then an
+/// `#EXTINF` + path line per entry. Paths are root-relative with forward slashes, so a
+/// portable player on the device resolves them against the imported Artist/Album/file
+/// layout when the playlist file sits at the device root.
+pub(crate) fn playlist_m3u8(entries: &[M3uEntry]) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    for e in entries {
+        out.push_str(&format!(
+            "#EXTINF:{},{} - {}\n{}\n",
+            e.duration_secs, e.artist, e.title, e.rel_path
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn diff_items_counts_new_vs_present_by_size() {
+        let tmp = std::env::temp_dir().join(format!("soul-import-diff-{}", std::process::id()));
+        let src = tmp.join("src");
+        let dest = tmp.join("dest");
+        write(&src.join("a.flac"), b"aaaa"); // 4 bytes
+        write(&src.join("b.flac"), b"bbbbbb"); // 6 bytes
+        write(&src.join("c.flac"), b"cc"); // 2 bytes
+        // a: already on device at the SAME size -> present; b: present but WRONG size ->
+        // new; c: absent -> new. Mirrors copy_items' size-only skip rule.
+        write(&dest.join("a.flac"), b"xxxx"); // 4 bytes
+        write(&dest.join("b.flac"), b"zz"); // 2 bytes (mismatch)
+
+        let items = plan(&src, &dest).unwrap();
+        let d = diff_items(&items);
+        assert_eq!(d.present_files, 1, "only a.flac matches on size");
+        assert_eq!(d.present_bytes, 4);
+        assert_eq!(d.new_files, 2, "b.flac (wrong size) + c.flac (absent)");
+        assert_eq!(d.new_bytes, 6 + 2);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
     fn a_cover_that_does_not_decode_is_still_copied() {
         let tmp = std::env::temp_dir().join(format!("soul-import-bad-{}", std::process::id()));
         let src = tmp.join("src");
@@ -604,5 +707,47 @@ mod tests {
         assert_eq!(sanitize(None, "Unknown"), "Unknown");
         assert_eq!(sanitize(Some("   "), "Unknown"), "Unknown");
         assert_eq!(sanitize(Some("trailing dots.. "), "x"), "trailing dots");
+    }
+
+    #[test]
+    fn device_rel_path_matches_the_import_layout() {
+        let t = TrackSource {
+            src: Path::new("/music/whatever/01 - song.flac").to_path_buf(),
+            artist: Some("A/C: DC".to_owned()),
+            album: Some("Back".to_owned()),
+        };
+        assert_eq!(device_rel_path(&t).unwrap(), "A_C_ DC/Back/01 - song.flac");
+        // Missing tags fall back exactly like plan_tracks' folder layout.
+        let u = TrackSource {
+            src: Path::new("x.mp3").to_path_buf(),
+            artist: None,
+            album: None,
+        };
+        assert_eq!(
+            device_rel_path(&u).unwrap(),
+            "Unknown Artist/Unknown Album/x.mp3"
+        );
+    }
+
+    #[test]
+    fn playlist_m3u8_is_extended_and_root_relative() {
+        let entries = vec![
+            M3uEntry {
+                rel_path: "A/Album/01.flac".to_owned(),
+                duration_secs: 180,
+                artist: "A".to_owned(),
+                title: "One".to_owned(),
+            },
+            M3uEntry {
+                rel_path: "B/\u{c1}lbum/02.flac".to_owned(), // non-ASCII survives (UTF-8)
+                duration_secs: -1,
+                artist: "B".to_owned(),
+                title: "Two".to_owned(),
+            },
+        ];
+        let s = playlist_m3u8(&entries);
+        assert!(s.starts_with("#EXTM3U\n"), "has the EXTM3U header");
+        assert!(s.contains("#EXTINF:180,A - One\nA/Album/01.flac\n"));
+        assert!(s.contains("#EXTINF:-1,B - Two\nB/\u{c1}lbum/02.flac\n"));
     }
 }

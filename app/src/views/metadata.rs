@@ -459,11 +459,16 @@ pub(crate) fn apply_bulk_field(s: &mut State, field: UiField) {
 /// (The applied edits ride the normal overlay/embed write + the apply generation
 /// re-indexes the Albums/Artists groupings, so navigation reflects the change.)
 pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
-    let Some(album) = s
+    // The album's identity is the opaque `album_key` the Albums view groups on, NOT
+    // the display name: two different albums can share a name ("Greatest Hits", a
+    // self-titled record, a compilation), so matching by name would bleed the edit
+    // into the other same-named album. Require a real (named) album, since "apply to
+    // album" is meaningless on a track with no album.
+    let Some(album_key) = s
         .library
         .iter()
-        .find(|t| t.audio_key == key)
-        .and_then(|t| t.album.clone())
+        .find(|t| t.audio_key == key && t.album.as_deref().is_some_and(|a| !a.trim().is_empty()))
+        .map(|t| t.album_key)
     else {
         return;
     };
@@ -484,7 +489,7 @@ pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
     let keys: Vec<u64> = s
         .library
         .iter()
-        .filter(|t| t.album.as_deref() == Some(album.as_ref()))
+        .filter(|t| t.album_key == album_key)
         .map(|t| t.audio_key)
         .collect();
     for k in keys {
@@ -3351,11 +3356,16 @@ mod tests {
         use crate::metadata_manager::UiField;
         let _locale = crate::config::use_test_locale("en");
         let shift = 2 * field_bits::TITLE.trailing_zeros();
-        let mut s = open_with(vec![
+        let mut tracks = vec![
             inferred_track(1, "One", "Shared Album", field_bits::TITLE, 3 << shift),
             inferred_track(2, "Two", "Shared Album", field_bits::TITLE, 3 << shift),
             inferred_track(3, "Other", "Different Album", field_bits::TITLE, 3 << shift),
-        ]);
+        ];
+        // Album identity is album_key, not the name: tracks 1+2 are one album, 3 another.
+        tracks[0].album_key = 10;
+        tracks[1].album_key = 10;
+        tracks[2].album_key = 20;
+        let mut s = open_with(tracks);
         s.metadata_mgr
             .set_manual(1, UiField::AlbumArtist, "The Band".into());
         apply_field_to_album(&mut s, 1, UiField::AlbumArtist);
@@ -3368,6 +3378,38 @@ mod tests {
             s.metadata_mgr.manual_value(3, UiField::AlbumArtist),
             None,
             "a different album is untouched"
+        );
+    }
+
+    /// Two DIFFERENT albums that happen to share a name ("Greatest Hits" is the classic
+    /// case) are distinct album_keys and distinct Albums cards; applying a field to one
+    /// must NOT bleed into the other, even though the name string matches.
+    #[test]
+    fn apply_field_to_album_keys_on_album_key_not_the_shared_name() {
+        use crate::metadata_manager::UiField;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut tracks = vec![
+            inferred_track(1, "A1", "Greatest Hits", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "A2", "Greatest Hits", field_bits::TITLE, 3 << shift),
+            // Same NAME, a different album (different key) by someone else.
+            inferred_track(3, "B1", "Greatest Hits", field_bits::TITLE, 3 << shift),
+        ];
+        tracks[0].album_key = 10;
+        tracks[1].album_key = 10;
+        tracks[2].album_key = 99; // the other "Greatest Hits"
+        let mut s = open_with(tracks);
+        s.metadata_mgr.set_manual(1, UiField::Genre, "Jazz".into());
+        apply_field_to_album(&mut s, 1, UiField::Genre);
+        assert_eq!(
+            s.metadata_mgr.manual_value(2, UiField::Genre),
+            Some("Jazz"),
+            "the same-key album track gets it"
+        );
+        assert_eq!(
+            s.metadata_mgr.manual_value(3, UiField::Genre),
+            None,
+            "the OTHER same-named album (different key) is untouched"
         );
     }
 

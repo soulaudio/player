@@ -231,6 +231,15 @@ impl UiField {
     pub(crate) fn is_numeric(self) -> bool {
         matches!(self, UiField::Year | UiField::Track | UiField::Disc)
     }
+
+    /// Whether "apply to the whole album" makes sense for this field. Title, track
+    /// number and disc number are inherently PER-TRACK (every track has its own),
+    /// so propagating one value across the album would be a mistake; the rest
+    /// (album, album-artist, year, genre, artist, composer, comment) are plausibly
+    /// album-wide, so the detail offers the apply-to-album shortcut for them.
+    pub(crate) fn applies_to_album(self) -> bool {
+        !matches!(self, UiField::Title | UiField::Track | UiField::Disc)
+    }
 }
 
 /// Whether `raw` is an acceptable value for a numeric `field`: empty (clears the
@@ -537,6 +546,7 @@ impl MetadataManager {
         {
             guess.accepted = !guess.accepted;
             self.dirty = true;
+            self.last_report = None;
         }
     }
 
@@ -546,6 +556,7 @@ impl MetadataManager {
             guess.accepted = true;
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Reject every guess across every candidate (back to the pre-review state).
@@ -606,6 +617,9 @@ impl MetadataManager {
     /// (All tracks) record a free-form value for a cell; a blank value clears it
     /// (so editing back to empty leaves no pending change).
     pub(crate) fn set_manual(&mut self, key: u64, field: UiField, value: String) {
+        // A fresh edit supersedes the last apply's result banner, so it never
+        // lingers stale beside newly-pending changes.
+        self.last_report = None;
         let v = normalize_field_value(field, &value);
         if v.is_empty() {
             self.manual.remove(&(key, field));
@@ -781,6 +795,7 @@ impl MetadataManager {
             }
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Set every guess on one candidate to `accepted` (the per-row checkbox). A
@@ -791,6 +806,7 @@ impl MetadataManager {
                 guess.accepted = accepted;
             }
             self.dirty = true;
+            self.last_report = None;
         }
     }
 
@@ -805,6 +821,7 @@ impl MetadataManager {
         {
             guess.accepted = !guess.accepted;
             self.dirty = true;
+            self.last_report = None;
         }
     }
 

@@ -249,7 +249,10 @@ pub(crate) fn overlay(s: &State, p: &Palette, cx: &Cx<State>, _scale: f32) -> Op
     if let Some(bar) = bulk_bar(s, p) {
         head = head.child(bar);
     }
-    if !compact {
+    // The column header belongs over an actual grid; drop it when the list is
+    // empty (a fully-tagged library or a filter that matches nothing) so the empty
+    // message stands on its own.
+    if !compact && !rows.is_empty() {
         head = head.child(grid_header(p));
     }
     // Body height = window minus the ACTUAL chrome (everything in the card that is
@@ -479,9 +482,10 @@ pub(crate) fn apply_field_to_album(s: &mut State, key: u64, field: UiField) {
 /// shown only when the track's album spans more than one track (`album_count`).
 fn album_apply_button(p: &Palette, key: u64, field: UiField, album_count: usize) -> El {
     let bkey = format!("meta-album-apply-{key}-{}", field_slug(field));
-    if album_count <= 1 {
-        // An inert, keyless spacer: a single-track album has nothing to propagate
-        // to, so the button's key exists only when the real button does.
+    if album_count <= 1 || !field.applies_to_album() {
+        // An inert, keyless spacer: nothing to propagate to on a single-track
+        // album, and per-track fields (title / track / disc) have no album-wide
+        // meaning. The button's key exists only when the real button does.
         return el();
     }
     el().key(bkey)
@@ -1959,7 +1963,7 @@ fn footer(s: &State, p: &Palette) -> El {
         .pb(PAD)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border);
     if let Some(report) = &s.metadata_mgr.last_report {
-        footer = footer.child(result_panel(p, report));
+        footer = footer.child(result_panel(p, report, &s.library));
     }
     footer = footer.child(write_options_row(s, p, dest));
     // The destination picker sizes to its three segments (a flexible spacer
@@ -2159,8 +2163,9 @@ fn dest_hint(dest: MetaDest) -> String {
 }
 
 /// The outcome of the last applied batch: the applied count over the per-file
-/// failures (if any).
-fn result_panel(p: &Palette, report: &WriteReport) -> El {
+/// failures (if any). A failed file is named by its track title (resolved from
+/// `library` via the stable audio key), never the opaque key itself.
+fn result_panel(p: &Palette, report: &WriteReport, library: &[TrackView]) -> El {
     let mut panel = col()
         .key("metadata-result")
         .gap(space::XXS)
@@ -2180,8 +2185,13 @@ fn result_panel(p: &Palette, report: &WriteReport) -> El {
                 .color(p.danger),
         );
         for (i, (key, reason)) in report.failed.iter().enumerate() {
+            let name = library
+                .iter()
+                .find(|t| t.audio_key == *key)
+                .and_then(|t| t.title.clone())
+                .unwrap_or_else(|| t!("metadata.unknownTrack").to_string());
             panel = panel.child(
-                text(format!("{key}: {reason}"))
+                text(format!("{name}: {reason}"))
                     .key(format!("metadata-result-fail-{i}"))
                     .font(type_::CAPTION)
                     .color(p.text_secondary)
@@ -3028,6 +3038,72 @@ mod tests {
         assert!(
             rt2.find("meta-album-apply-1-albumartist").is_none(),
             "no apply-to-album button for a one-track album"
+        );
+    }
+
+    /// The apply-to-album button is withheld for the inherently per-track fields
+    /// (title / track / disc), even in a multi-track album, since propagating one
+    /// value across the album would be wrong; album-level fields keep it.
+    #[test]
+    fn apply_to_album_button_is_absent_for_per_track_fields() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Shared", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Shared", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.expanded.insert(1);
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        for slug in ["title", "track", "disc"] {
+            assert!(
+                rt.find(&format!("meta-album-apply-1-{slug}")).is_none(),
+                "{slug} is per-track: no album-wide button"
+            );
+        }
+        assert!(
+            rt.find("meta-album-apply-1-albumartist").is_some(),
+            "album-artist is album-level: the button is offered"
+        );
+        // The predicate itself.
+        assert!(!UiField::Title.applies_to_album());
+        assert!(!UiField::Track.applies_to_album());
+        assert!(!UiField::Disc.applies_to_album());
+        for f in [
+            UiField::Album,
+            UiField::AlbumArtist,
+            UiField::Year,
+            UiField::Genre,
+        ] {
+            assert!(f.applies_to_album(), "{f:?} is album-level");
+        }
+    }
+
+    /// A fresh edit clears the banner from the previous Apply, so a stale "Updated
+    /// N tracks" never sits beside newly-pending edits.
+    #[test]
+    fn a_new_edit_clears_the_last_apply_result() {
+        use crate::metadata_manager::UiField;
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![inferred_track(
+            1,
+            "Guess",
+            "Album X",
+            field_bits::TITLE,
+            3 << shift,
+        )]);
+        s.metadata_mgr.last_report = Some(soul_player_host::WriteReport {
+            applied: 3,
+            failed: Vec::new(),
+        });
+        s.metadata_mgr
+            .set_manual(1, UiField::Title, "Edited".into());
+        assert!(
+            s.metadata_mgr.last_report.is_none(),
+            "a new manual edit clears the stale apply result"
         );
     }
 

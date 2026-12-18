@@ -394,6 +394,129 @@ fn navigating_to_a_split_artist_opens_its_own_page() {
     );
 }
 
+/// e2e: a track whose genre is a combined "Rock; Pop" with no multi-genre list (what a
+/// Fix-Tags genre edit produces) renders a SEPARATE tile per genre in the Genres grid -
+/// the same split the Artists view does, now verified through the Genres UI.
+#[test]
+fn a_split_genre_renders_a_tile_per_genre_in_the_grid() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let t = genre_track(1, "Rock; Pop"); // single `genre` field, empty `genres` list
+    s.library = vec![t];
+    s.route = Route::Genres;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.presented("genre-tile-0").is_some(),
+        "the first split genre has a tile"
+    );
+    assert!(
+        rt.presented("genre-tile-1").is_some(),
+        "the SECOND split genre has its own tile too (not one combined bucket)"
+    );
+    let names: Vec<String> = rt
+        .state
+        .grouped_genres()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    assert_eq!(names.len(), 2, "exactly two genres: {names:?}");
+    assert!(
+        names.contains(&"Rock".to_string()) && names.contains(&"Pop".to_string()),
+        "both split genres are present: {names:?}"
+    );
+}
+
+/// e2e: navigating from a split-out genre's tile opens THAT genre's detail page
+/// (open_genre is the single name, not the combined "Rock; Pop" string).
+#[test]
+fn navigating_to_a_split_genre_opens_its_own_page() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let t = genre_track(1, "Rock; Pop");
+    s.library = vec![t];
+    s.route = Route::Genres;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    let idx = rt
+        .state
+        .grouped_genres()
+        .iter()
+        .position(|g| g.name == "Pop")
+        .expect("Pop is one of the split genres");
+    let (r, _) = rt
+        .presented(&format!("genre-tile-{idx}"))
+        .expect("the Pop genre tile renders");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.route == Route::Genre,
+        "clicking opens a genre page"
+    );
+    assert_eq!(
+        rt.state.open_genre.as_deref(),
+        Some("Pop"),
+        "it opens the split-out genre, NOT the combined \"Rock; Pop\" string"
+    );
+}
+
+/// e2e: the split fallback also holds for the Main (album-artists) credit view - a
+/// combined album_artist "Band X; Band Y" with no album-artist credit list renders a
+/// SEPARATE card per album-artist, same as the track-artist split.
+#[test]
+fn a_split_album_artist_renders_per_artist_in_main_view() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.sidebar_collapsed = false;
+    let mut t = album_track(1, "Song");
+    t.album_artist = Some("Band X; Band Y".into());
+    // The album-artist credit list (album_artists) is empty by default, so Main falls
+    // back to the single album_artist field and splits it.
+    s.library = vec![t];
+    s.artist_credit_view = config::ArtistCreditView::Main;
+    s.route = Route::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), env);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.presented("artist-0").is_some(),
+        "the first split album-artist has a card"
+    );
+    assert!(
+        rt.presented("artist-1").is_some(),
+        "the SECOND split album-artist has its own card too"
+    );
+    let names: Vec<String> = rt
+        .state
+        .grouped_artists()
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    assert_eq!(names.len(), 2, "exactly two album-artists: {names:?}");
+    assert!(
+        names.contains(&"Band X".to_string()) && names.contains(&"Band Y".to_string()),
+        "both split album-artists are present: {names:?}"
+    );
+}
+
 /// Clicking the playing track's artist (on the Now Playing page / player bar / queue
 /// row, which share the artist-link helper) navigates to that artist's page.
 #[test]

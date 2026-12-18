@@ -173,9 +173,9 @@ impl ShortcutAction {
             Self::LyricsSyncReset => &["0"],
             Self::Back => &["escape", "backspace"],
             Self::ManagerUndo => &["ctrl+z"],
-            // One default chord (a second would make two wide pills overflow the
-            // narrow Settings row at the longest locale); Ctrl+Y can be ADDED there.
-            Self::ManagerRedo => &["ctrl+shift+z"],
+            // Both the modern Ctrl+Shift+Z and the classic Windows Ctrl+Y; the
+            // Settings row wraps its pills so two of them never overflow.
+            Self::ManagerRedo => &["ctrl+shift+z", "ctrl+y"],
         }
     }
 

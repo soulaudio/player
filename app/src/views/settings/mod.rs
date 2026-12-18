@@ -1740,12 +1740,22 @@ fn keyboard_settings(s: &State, p: &Palette) -> El {
             );
         }
         list = list.child(
+            // Wrap rather than justify_between: a grow spacer pushes the chord
+            // pills to the trailing edge on one line, but when the label + pills
+            // don't fit (a long locale, two redo pills) the pills wrap below the
+            // label instead of running off the card edge.
             row()
                 .key(format!("kbd-row-{}", action.id()))
                 .center_y()
-                .justify_between()
+                .gap(space::SM)
+                .flex_wrap()
                 .py(space::SM)
                 .child(text(t!(action.label_key()).to_string()).color(p.fg))
+                .child(
+                    el().key(format!("kbd-row-spacer-{}", action.id()))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(right),
         );
     }

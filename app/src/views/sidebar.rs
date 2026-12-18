@@ -329,7 +329,7 @@ fn metadata_button(s: &State, p: &Palette) -> El {
     let mut inner = row()
         .center_y()
         .gap(space::XXS)
-        .child(icon(&icons::DISC, 16.0).color(p.text_secondary));
+        .child(icon(&icons::LIBRARY, 16.0).color(p.text_secondary));
     if count > 0 {
         // A small presence dot, no number: the badge just means "there's
         // something to review"; the exact count lives in the Manager's summary.

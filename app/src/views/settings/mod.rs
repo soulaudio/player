@@ -1639,7 +1639,20 @@ fn switch_row(
 fn keyboard_settings(s: &State, p: &Palette) -> El {
     let platform = rune::KeyPlatform::current();
     let mut list = card("settings-keyboard-card", p);
+    // The actions are ordered by category; a heading leads each group so, e.g., the
+    // Manager's Undo / Redo sit under their own "Metadata Manager" section.
+    let mut cat: Option<crate::shortcuts::ShortcutCategory> = None;
     for action in crate::shortcuts::ShortcutAction::ALL {
+        if cat != Some(action.category()) {
+            cat = Some(action.category());
+            list = list.child(
+                text(t!(action.category().label_key()).to_string())
+                    .key(format!("kbd-section-{}", action.category().label_key()))
+                    .font(type_::LABEL)
+                    .color(p.text_secondary)
+                    .pt(space::MD),
+            );
+        }
         let capturing = s.kbd_capturing == Some(action);
         // One pill per bound chord. An action can hold several (for example Back is Escape
         // and Backspace); each pill shows its label, and, when the action has more than one,

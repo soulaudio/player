@@ -7780,6 +7780,20 @@ fn dispatch_shortcut(s: &mut State, action: shortcuts::ShortcutAction, tx: &mut 
         // still closes an open overlay first; Backspace is consumed by a focused text field
         // before it reaches here, so it only steps back when not typing.
         A::Back => go_back(s),
+        // Undo / redo the Fix-Tags Manager's pending edits, only while it is open
+        // (a no-op key everywhere else). A focused cell editor consumes the key for
+        // its own text undo before this is reached, so it steps the edit history
+        // only when not typing in a cell.
+        A::ManagerUndo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.undo();
+            }
+        }
+        A::ManagerRedo => {
+            if s.metadata_mgr.open {
+                s.metadata_mgr.redo();
+            }
+        }
     }
 }
 

@@ -40,11 +40,39 @@ pub(crate) enum ShortcutAction {
     /// editing before `handle_key` sees it, and Escape first closes any open overlay, so Back
     /// only fires when neither applies.
     Back,
+    /// Undo / redo the pending edits in the Fix-Tags Metadata Manager. These act only
+    /// while the Manager is open (see `dispatch_shortcut`); a focused cell editor
+    /// consumes the key for its own text undo first, so they step the Manager's edit
+    /// history only when not typing.
+    ManagerUndo,
+    ManagerRedo,
+}
+
+/// A grouping of shortcuts in the Settings -> Keyboard pane, so related bindings sit
+/// under one heading.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShortcutCategory {
+    Playback,
+    Navigation,
+    Lyrics,
+    Manager,
+}
+
+impl ShortcutCategory {
+    /// The i18n key for this category's section heading.
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::Playback => "settings.kbdSectionPlayback",
+            Self::Navigation => "settings.kbdSectionNavigation",
+            Self::Lyrics => "settings.kbdSectionLyrics",
+            Self::Manager => "settings.kbdSectionManager",
+        }
+    }
 }
 
 impl ShortcutAction {
     /// Every action, in display order.
-    pub(crate) const ALL: [ShortcutAction; 14] = [
+    pub(crate) const ALL: [ShortcutAction; 16] = [
         Self::PlayPause,
         Self::Next,
         Self::Prev,
@@ -55,11 +83,31 @@ impl ShortcutAction {
         Self::RepeatCycle,
         Self::ScrollTop,
         Self::ScrollBottom,
+        Self::Back,
         Self::LyricsSyncEarlier,
         Self::LyricsSyncLater,
         Self::LyricsSyncReset,
-        Self::Back,
+        Self::ManagerUndo,
+        Self::ManagerRedo,
     ];
+
+    /// The Settings-pane section this action groups under.
+    pub(crate) fn category(self) -> ShortcutCategory {
+        use ShortcutCategory as C;
+        match self {
+            Self::PlayPause
+            | Self::Next
+            | Self::Prev
+            | Self::VolumeUp
+            | Self::VolumeDown
+            | Self::Mute
+            | Self::Shuffle
+            | Self::RepeatCycle => C::Playback,
+            Self::ScrollTop | Self::ScrollBottom | Self::Back => C::Navigation,
+            Self::LyricsSyncEarlier | Self::LyricsSyncLater | Self::LyricsSyncReset => C::Lyrics,
+            Self::ManagerUndo | Self::ManagerRedo => C::Manager,
+        }
+    }
 
     /// The stable id used as this action's key in the config file. Never change these, old
     /// configs key off them.
@@ -79,6 +127,8 @@ impl ShortcutAction {
             Self::LyricsSyncLater => "lyrics-sync-later",
             Self::LyricsSyncReset => "lyrics-sync-reset",
             Self::Back => "back",
+            Self::ManagerUndo => "manager-undo",
+            Self::ManagerRedo => "manager-redo",
         }
     }
 
@@ -99,6 +149,8 @@ impl ShortcutAction {
             Self::LyricsSyncLater => "settings.kbdLyricsLater",
             Self::LyricsSyncReset => "settings.kbdLyricsReset",
             Self::Back => "settings.kbdBack",
+            Self::ManagerUndo => "settings.kbdManagerUndo",
+            Self::ManagerRedo => "settings.kbdManagerRedo",
         }
     }
 
@@ -120,6 +172,10 @@ impl ShortcutAction {
             Self::LyricsSyncLater => &["-"],
             Self::LyricsSyncReset => &["0"],
             Self::Back => &["escape", "backspace"],
+            Self::ManagerUndo => &["ctrl+z"],
+            // One default chord (a second would make two wide pills overflow the
+            // narrow Settings row at the longest locale); Ctrl+Y can be ADDED there.
+            Self::ManagerRedo => &["ctrl+shift+z"],
         }
     }
 
@@ -535,7 +591,7 @@ mod tests {
             s.action_for_on(&ev(Key::End, ctrl()), PC),
             Some(ShortcutAction::ScrollBottom)
         );
-        assert_eq!(ShortcutAction::ALL.len(), 14);
+        assert_eq!(ShortcutAction::ALL.len(), 16);
         // Stable ids + default chords round-trip through parse.
         assert_eq!(ShortcutAction::ScrollTop.id(), "scroll-top");
         assert_eq!(ShortcutAction::ScrollBottom.id(), "scroll-bottom");

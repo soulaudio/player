@@ -6214,6 +6214,16 @@ fn spawn_metadata_apply(s: &mut State) {
         edits = filter_fill_only(edits, &s.library);
     }
     if edits.is_empty() {
+        // Under Fill-empty, the batch can legitimately empty out (every accepted field
+        // is already populated). The Apply button was enabled on the PRE-filter count,
+        // so a silent return reads as a dead button: surface a "nothing to fill" result
+        // instead of doing nothing visible.
+        if s.metadata_fill_only {
+            s.metadata_mgr.apply_notice = Some(metadata_manager::ApplyNotice::Applied {
+                applied: 0,
+                failed: 0,
+            });
+        }
         return;
     }
     let dest = s.metadata_mgr.dest;
@@ -6269,9 +6279,22 @@ pub(crate) fn finish_apply(s: &mut State, result: std::io::Result<WriteReport>) 
     s.metadata_mgr.last_report = result.ok();
     if wrote {
         s.metadata_apply_gen = s.metadata_apply_gen.wrapping_add(1);
-        // The free-form manual edits have been written; drop them so they are not
-        // re-applied and the Apply count returns to the accepted-guess total.
-        s.metadata_mgr.clear_manual();
+        // Drop the pending manual edits ONLY when the whole batch landed: the embed
+        // backend returns Ok even when some tracks are in `report.failed`, and a
+        // mid-batch Cancel leaves the rest unwritten (and absent from `failed`). The
+        // report exposes failed keys but not applied keys, so we cannot drop only the
+        // written ones - keep every edit on any failure/cancel so the unwritten tracks'
+        // edits survive for a retry (re-applying a written track is idempotent). The
+        // overlay dest never fails or cancels, so a pure-overlay apply always clears.
+        let cancelled = s.metadata_cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let fully_applied = s
+            .metadata_mgr
+            .last_report
+            .as_ref()
+            .is_none_or(|r| r.failed.is_empty());
+        if fully_applied && !cancelled {
+            s.metadata_mgr.clear_manual();
+        }
     }
     // Refetch the library so applied overrides show and rebuild the review
     // session so applied tracks drop out of it.

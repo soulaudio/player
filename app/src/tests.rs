@@ -22075,6 +22075,63 @@ fn finish_apply_records_the_report_and_clears_the_busy_flag() {
     ));
 }
 
+/// A partial failure (or a mid-batch cancel) must NOT wipe pending manual edits: the
+/// report exposes failed keys but not applied keys, so every edit is kept for a retry
+/// rather than silently lost. A fully-clean, non-cancelled report clears them as before.
+#[test]
+fn finish_apply_keeps_edits_on_failure_or_cancel_and_clears_on_clean_success() {
+    use crate::metadata_manager::UiField;
+    let mut s = State::new(PlayerHandle::offline());
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Edited".into());
+
+    // A report with a failed track: the pending edit survives for a retry.
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![(2, "locked".to_string())],
+        }),
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        Some("Edited"),
+        "a partial failure keeps the pending edits"
+    );
+
+    // A fully-clean, non-cancelled report clears them.
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 1,
+            failed: vec![],
+        }),
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        None,
+        "a fully-applied batch clears the pending edits"
+    );
+
+    // A cancelled batch (cancel flag set) keeps edits even with no failures.
+    s.metadata_mgr
+        .set_manual(1, UiField::Title, "Edited2".into());
+    s.metadata_cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    finish_apply(
+        &mut s,
+        Ok(WriteReport {
+            applied: 0,
+            failed: vec![],
+        }),
+    );
+    assert_eq!(
+        s.metadata_mgr.manual_value(1, UiField::Title),
+        Some("Edited2"),
+        "a cancelled batch keeps edits (the unwritten tracks are not lost)"
+    );
+}
+
 /// Applying with a destructive destination (Embed) opens the "write to your
 /// files" confirm instead of writing; the reversible Overlay applies with none.
 #[test]

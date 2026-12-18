@@ -1204,12 +1204,19 @@ fn all_tracks_row(p: &Palette, s: &State, audio_key: u64, track: &TrackView, com
             .pb(space::XS);
         // How many tracks share this album, so each field can offer an
         // "apply to the whole album" action (shown only for a multi-track album).
-        let album_count = track.album.as_deref().map_or(0, |a| {
-            s.library
-                .iter()
-                .filter(|t| t.album.as_deref() == Some(a))
-                .count()
-        });
+        // Count by the opaque album_key the apply reducer propagates on, NOT the
+        // display name: two different albums can share a name, and counting by name
+        // would advertise "Apply to N tracks" for a set the edit never touches.
+        let album_count = track
+            .album
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .map_or(0, |_| {
+                s.library
+                    .iter()
+                    .filter(|t| t.album_key == track.album_key)
+                    .count()
+            });
         for field in UiField::PRIMARY.into_iter().chain(UiField::EXTRA) {
             detail = detail.child(
                 row()

@@ -568,6 +568,7 @@ impl MetadataManager {
             guess.accepted = false;
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Set every guess's acceptance to `accepted` across only the candidates at
@@ -585,6 +586,7 @@ impl MetadataManager {
             }
         }
         self.dirty = true;
+        self.last_report = None;
     }
 
     /// Open the "Fix Tags" modal: reset the confidence filter + expansions to a

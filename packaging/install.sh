@@ -35,11 +35,11 @@ set -eu
 # Colour variables, empty until detect_term (below) resolves them.
 ACCENT='' BOLD='' GREEN='' RED='' RESET=''
 
-REPO="${SOUL_PLAYER_REPO:-soulaudio/player}"
-# SOUL_PLAYER_RELEASES_URL points the script at a mirror laid out like a GitHub
+REPO="${SOUL_AUDIO_PLAYER_REPO:-soulaudio/player}"
+# SOUL_AUDIO_PLAYER_RELEASES_URL points the script at a mirror laid out like a GitHub
 # releases page (latest/download/..., download/<tag>/...). The release workflow
 # uses it to run this exact script against a release before it is published.
-BASE="${SOUL_PLAYER_RELEASES_URL:-https://github.com/${REPO}/releases}"
+BASE="${SOUL_AUDIO_PLAYER_RELEASES_URL:-https://github.com/${REPO}/releases}"
 # The lowest glibc the release binaries are built against; see docs/INSTALL.md.
 MIN_GLIBC_MAJOR=2
 MIN_GLIBC_MINOR=35
@@ -248,7 +248,7 @@ banner() {
 }
 
 if [ "$action" = install ]; then banner; fi
-if [ -n "${SOUL_PLAYER_BANNER_ONLY:-}" ]; then exit 0; fi
+if [ -n "${SOUL_AUDIO_PLAYER_BANNER_ONLY:-}" ]; then exit 0; fi
 
 need() {
 	command -v "$1" >/dev/null 2>&1 || err "this script needs $1, which is not installed"

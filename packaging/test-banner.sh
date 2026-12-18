@@ -1,6 +1,6 @@
 #!/bin/sh
 # Network-free test of the installer's banner (packaging/install.sh), driven
-# through the SOUL_PLAYER_BANNER_ONLY seam: it runs the capability probe and the
+# through the SOUL_AUDIO_PLAYER_BANNER_ONLY seam: it runs the capability probe and the
 # banner, then exits before any download. Width, colour and charset are all
 # environment-overridable, so almost every branch is testable without a pty.
 set -eu
@@ -10,7 +10,7 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 INSTALL="${HERE}/install.sh"
 fails=0
 
-run() { env "$@" SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL"; }
+run() { env "$@" SOUL_AUDIO_PLAYER_BANNER_ONLY=1 sh "$INSTALL"; }
 ok() { printf 'ok: %s\n' "$1"; }
 no() { printf 'FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
 
@@ -46,9 +46,9 @@ hasline "ascii: hash mark" '#####' "$out"
 
 # --- colour on the installer's own lines (forced, so no pty is needed) ---
 esc=$(printf '\033')
-out=$(env CLICOLOR_FORCE=1 SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
+out=$(env CLICOLOR_FORCE=1 SOUL_AUDIO_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
 hasline "err: coloured when colour is forced" "$esc" "$out"
-out=$(env NO_COLOR=1 CLICOLOR_FORCE=1 SOUL_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
+out=$(env NO_COLOR=1 CLICOLOR_FORCE=1 SOUL_AUDIO_PLAYER_BANNER_ONLY=1 sh "$INSTALL" --bogus 2>&1 || true)
 noline "err: NO_COLOR wins, stays plain" "$esc" "$out"
 
 # --- golden snapshots (colour off; catches any change to the baked art) ---

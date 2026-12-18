@@ -26,12 +26,17 @@ pub mod eink_cover;
 pub mod eq;
 // Firmware update check (#105): compare the connected device's version against
 // the latest Soul Audio Listener GitHub release. Check only; flashing is later.
+pub mod firmware_flash;
 pub mod firmware_update;
 pub mod generated_cover;
 // The (dev-only) hardware device manager's USB transport: a pure-Rust `nusb`
 // hotplug watcher over a connected Soul Audio device, and (later) in-process
 // firmware flashing. No external toolchain is ever run from here (ADR 0020).
 pub mod hardware;
+// The device vendor wire protocol (shared with the Listener firmware). Re-exported
+// because `hardware::DeviceReport` exposes these types in its public API, so a
+// consumer (and the device-manager e2e tests) must be able to name them.
+pub use soul_usb_protocol;
 mod media_remote; // Task 2 fills this in; declare it now so the crate layout is set.
 // Public (not just `mod`) so the crate's own integration tests
 // (`tests/remote_e2e.rs`, a separate crate) can drive the exact same
@@ -1273,7 +1278,7 @@ impl Default for PlayerHandle {
 
 impl PlayerHandle {
     /// Build with the sink `SinkMode::from_env()` picks (Device, or Offline when
-    /// `SOUL_PLAYER_OFFLINE` is set).
+    /// `SOUL_AUDIO_PLAYER_OFFLINE` is set).
     pub fn new() -> Self {
         Self::with_sink_mode(SinkMode::from_env())
     }
@@ -3725,13 +3730,13 @@ impl PlayerHandle {
             .collect()
     }
 
-    /// If `SOUL_PLAYER_FOLDER` is set, load it as the watched source set, the
+    /// If `SOUL_AUDIO_PLAYER_FOLDER` is set, load it as the watched source set, the
     /// shared launch harness for both heads. Uses `set_folders`, not
     /// `open_folder`, so the library populates WITHOUT autoplaying (an app
     /// shouldn't start playing on its own at launch); `open_folder` keeps its
     /// play-from-0 for callers that want it.
     pub fn autoload_from_env(&self) -> anyhow::Result<()> {
-        if let Some(dir) = std::env::var_os("SOUL_PLAYER_FOLDER") {
+        if let Some(dir) = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER") {
             self.set_folders(&[PathBuf::from(dir)])?;
         }
         Ok(())
@@ -4157,6 +4162,18 @@ impl PlayerHandle {
             }
         }
         *guard = Some(actor);
+    }
+
+    /// The source file path for each of `ids` (library track ids), in order, `None` for
+    /// any id not in the current library or that has no local path (a remote-source
+    /// track). The device-manager library import uses this to copy the selected tracks'
+    /// files to the device.
+    pub fn paths_of(&self, ids: &[u32]) -> Vec<Option<PathBuf>> {
+        let guard = self.inner.library.lock().expect("library mutex");
+        let Some(lib) = guard.as_ref() else {
+            return vec![None; ids.len()];
+        };
+        ids.iter().map(|&id| lib.path_of(id)).collect()
     }
 
     /// The library track id for each of `paths` (`None` where the file isn't in the library),
@@ -7520,7 +7537,7 @@ mod tests {
     /// manually with (default root `E:\audio-library`, override via the env var):
     ///
     /// ```text
-    /// SOUL_PLAYER_FOLDER=E:/audio-library \
+    /// SOUL_AUDIO_PLAYER_FOLDER=E:/audio-library \
     ///   CARGO_TARGET_DIR=E:/cargo-target/ng-phase0b CARGO_BUILD_JOBS=4 \
     ///   cargo test --manifest-path crates/soul-player-host/Cargo.toml \
     ///     real_library_v9_cold_then_warm -- --ignored --nocapture
@@ -7545,12 +7562,12 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::{Instant, SystemTime};
 
-        let lib_dir = std::env::var_os("SOUL_PLAYER_FOLDER")
+        let lib_dir = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER")
             .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
         if !lib_dir.is_dir() {
             eprintln!(
                 "SKIP real_library_v9_cold_then_warm: {} is absent \
-                 (set SOUL_PLAYER_FOLDER to a real library to run it)",
+                 (set SOUL_AUDIO_PLAYER_FOLDER to a real library to run it)",
                 lib_dir.display()
             );
             return;

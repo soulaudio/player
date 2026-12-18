@@ -19,6 +19,10 @@ pub enum FirmwareUpdate {
         version: String,
         /// The release notes, when present.
         notes: Option<String>,
+        /// Direct download URL of the application firmware `.bin` asset, when the
+        /// release ships one (the `…-fw-vX.Y.Z.bin` published by the firmware CD).
+        /// `None` means a newer release exists but carries no installable image.
+        asset_url: Option<String>,
     },
     /// Could not determine (no releases published yet, or the lookup failed).
     Unknown,
@@ -33,11 +37,12 @@ const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/soulaudio/listene
 /// [`FirmwareUpdate::Unknown`].
 pub fn check_latest(current_version: &str) -> FirmwareUpdate {
     match fetch_latest_release() {
-        Ok(Some((tag, notes))) => {
-            if is_newer(current_version, &tag) {
+        Ok(Some(release)) => {
+            if is_newer(current_version, &release.tag) {
                 FirmwareUpdate::Available {
-                    version: tag,
-                    notes,
+                    version: release.tag,
+                    notes: release.notes,
+                    asset_url: release.asset_url,
                 }
             } else {
                 FirmwareUpdate::UpToDate
@@ -51,9 +56,50 @@ pub fn check_latest(current_version: &str) -> FirmwareUpdate {
     }
 }
 
-/// Fetch the latest release's `(tag, notes)`, or `None` when the repo has no
-/// releases (HTTP 404).
-fn fetch_latest_release() -> anyhow::Result<Option<(String, Option<String>)>> {
+/// Download the firmware image at `asset_url` (a GitHub release asset). Blocking; run
+/// off the UI thread. The bytes are the raw ACTIVE-slot image handed to the DFU flasher.
+pub fn download_asset(asset_url: &str) -> anyhow::Result<Vec<u8>> {
+    download_asset_with_progress(asset_url, |_done, _total| {})
+}
+
+/// Like [`download_asset`] but streams the body in chunks, calling `on_progress(done,
+/// total)` as bytes arrive so the UI can show a determinate download bar. `total` is the
+/// server's Content-Length, or `0` when it sent none (the caller then shows an
+/// indeterminate bar). Blocking; run off the UI thread.
+pub fn download_asset_with_progress(
+    asset_url: &str,
+    mut on_progress: impl FnMut(u64, u64),
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(concat!("soul-audio-player/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let mut resp = client.get(asset_url).send()?.error_for_status()?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut out: Vec<u8> = Vec::with_capacity(total as usize);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        on_progress(out.len() as u64, total);
+    }
+    Ok(out)
+}
+
+/// A latest-release lookup result.
+struct Release {
+    tag: String,
+    notes: Option<String>,
+    asset_url: Option<String>,
+}
+
+/// Fetch the latest release (tag, notes, and the application firmware asset URL), or
+/// `None` when the repo has no releases (HTTP 404).
+fn fetch_latest_release() -> anyhow::Result<Option<Release>> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("soul-audio-player/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
@@ -71,7 +117,30 @@ fn fetch_latest_release() -> anyhow::Result<Option<(String, Option<String>)>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Ok(Some((tag.to_owned(), notes)))
+    Ok(Some(Release {
+        tag: tag.to_owned(),
+        notes,
+        asset_url: application_asset_url(&body),
+    }))
+}
+
+/// The `browser_download_url` of the release's application firmware `.bin` asset. The
+/// firmware CD publishes `soul-audio-listener-fw-vX.Y.Z.bin` (the app image) alongside
+/// `…-bootloader-….bin`; pick the former, never the bootloader (flashing a bootloader
+/// image over DFU would be wrong and is not what the player installs).
+fn application_asset_url(body: &serde_json::Value) -> Option<String> {
+    let assets = body["assets"].as_array()?;
+    assets
+        .iter()
+        .filter_map(|a| {
+            let name = a["name"].as_str()?;
+            let url = a["browser_download_url"].as_str()?;
+            Some((name.to_owned(), url.to_owned()))
+        })
+        .filter(|(name, _)| name.ends_with(".bin") && !name.contains("bootloader"))
+        // Prefer a name that marks it the firmware (`-fw-`), else any non-bootloader bin.
+        .max_by_key(|(name, _)| i32::from(name.contains("fw")))
+        .map(|(_, url)| url)
 }
 
 /// Whether `candidate`'s leading semver is strictly newer than `current`'s. Both
@@ -115,6 +184,29 @@ mod tests {
         assert_eq!(parse_leading_semver("fw-v1.4.2-rc1"), Some((1, 4, 2)));
         assert_eq!(parse_leading_semver("2.0"), Some((2, 0, 0)));
         assert_eq!(parse_leading_semver("nope"), None);
+    }
+
+    #[test]
+    #[ignore = "network: hits the real soulaudio/listener GitHub releases"]
+    fn finds_the_published_release_and_downloads_its_asset() {
+        let update = check_latest("0.3.0");
+        println!("check for 0.3.0: {update:?}");
+        let FirmwareUpdate::Available {
+            asset_url: Some(url),
+            version,
+            ..
+        } = update
+        else {
+            panic!("expected an available release carrying a .bin asset, got {update:?}");
+        };
+        println!("release {version} asset: {url}");
+        let bytes = download_asset(&url).expect("download the release asset");
+        println!("downloaded {} bytes", bytes.len());
+        assert!(
+            bytes.len() > 100_000,
+            "the firmware image should be a few hundred KB, got {}",
+            bytes.len()
+        );
     }
 
     #[test]

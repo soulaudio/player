@@ -1,6 +1,6 @@
 //! Rune UI head for Soul Audio Player, the one desktop UI. Wires
 //! `soul_player_host::PlayerHandle` into a Rune `App`: builds the host, autoloads
-//! a library from `SOUL_PLAYER_FOLDER`, and folds backend `Tick`/`Queue` events
+//! a library from `SOUL_AUDIO_PLAYER_FOLDER`, and folds backend `Tick`/`Queue` events
 //! into `State` via `AppHandle::update`. The view is a two-region shell: a
 //! fixed-width `views::sidebar` (Library/Settings nav, `views::queue`,
 //! `views::player` panel) on the left, and the routed main area, the
@@ -1790,6 +1790,24 @@ struct State {
     /// The firmware-update check for the connected device, run when the dialog
     /// opens (see `devices::check_update`).
     firmware_update: devices::FirmwareCheck,
+    /// The firmware-flash (DFU update) progress; `Idle` until a flash is started
+    /// (see `devices::flash_firmware`).
+    flash: devices::FlashState,
+    /// The library-import progress; `Idle` until an import is started (see
+    /// `devices::import_library`).
+    import: devices::ImportState,
+    /// Albums (by `TrackView::album_key`) checked in the device-import checklist.
+    import_selection: std::collections::BTreeSet<u32>,
+    /// The device-import checklist's search box (filters albums by album/artist/title).
+    import_search: rune::TextEdit,
+    /// Which axis the device-import checklist groups by: albums or artists.
+    import_axis: devices::ImportAxis,
+    /// Which device-dialog tab is showing (Info / Manage).
+    devices_tab: devices::DeviceTab,
+    /// Settings → Appearance (dev builds): hide the dev-only Device button from the
+    /// sidebar. Persisted; the button renders only when `devices::enabled()` and this
+    /// is false. Does not affect the background watch, only the button's visibility.
+    hide_device_manager: bool,
     /// Set at startup (`logging::begin_session`) when the previous session ended
     /// without a clean exit, surfaces the dismissible "report this crash" banner.
     crashed_last_session: bool,
@@ -2241,6 +2259,13 @@ impl State {
             devices: devices::DevicesState::default(),
             devices_open: false,
             firmware_update: devices::FirmwareCheck::default(),
+            flash: devices::FlashState::default(),
+            import: devices::ImportState::default(),
+            import_selection: std::collections::BTreeSet::new(),
+            import_search: rune::TextEdit::new(""),
+            import_axis: devices::ImportAxis::default(),
+            devices_tab: devices::DeviceTab::default(),
+            hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.
             crashed_last_session: false,
             move_offer: None,
@@ -5582,6 +5607,14 @@ pub(crate) fn set_minimize_to_tray(s: &mut State, on: bool) {
     config::save_minimize_to_tray(on);
 }
 
+/// Set + persist whether the dev-only Device button is hidden from the sidebar
+/// (the Appearance settings toggle, shown only in dev builds). The background USB
+/// watch is unaffected; this only controls the button's visibility.
+pub(crate) fn set_hide_device_manager(s: &mut State, on: bool) {
+    s.hide_device_manager = on;
+    config::save_hide_device_manager(on);
+}
+
 /// Set + persist whether a radio autoplays when the queue ends (the Music Data
 /// settings toggle). See ADR 0001: this opt-in is the explicit action that lets
 /// playback continue past the user's queue.
@@ -7035,7 +7068,7 @@ fn toggle_maximized_from_titlebar(s: &mut State, tx: &mut Tx) {
     tx.toggle_maximized();
 }
 
-/// Start playing the loaded library on launch when `SOUL_PLAYER_AUTOPLAY` is
+/// Start playing the loaded library on launch when `SOUL_AUDIO_PLAYER_AUTOPLAY` is
 /// set, the hook the Linux session E2E test uses to get a track playing.
 ///
 /// Why a hook rather than driving the UI: the end-to-end test asserts what the
@@ -7045,17 +7078,17 @@ fn toggle_maximized_from_titlebar(s: &mut State, tx: &mut Tx) {
 /// than one env var, and it would test the click path rather than the thing
 /// under test.
 ///
-/// Joins the existing `SOUL_PLAYER_*` dev/e2e family (`SOUL_PLAYER_FOLDER`,
-/// `SOUL_PLAYER_NO_UPDATE`); unset in any normal run, so a user never trips it.
+/// Joins the existing `SOUL_AUDIO_PLAYER_*` dev/e2e family (`SOUL_AUDIO_PLAYER_FOLDER`,
+/// `SOUL_AUDIO_PLAYER_NO_UPDATE`); unset in any normal run, so a user never trips it.
 /// Issues the same `PlayContext` the "Play All" pill does, so the test exercises
 /// the real play path.
 fn autoplay_from_env(s: &mut State) {
-    if std::env::var_os("SOUL_PLAYER_AUTOPLAY").is_none() {
+    if std::env::var_os("SOUL_AUDIO_PLAYER_AUTOPLAY").is_none() {
         return;
     }
     let ids: Vec<u32> = s.library.iter().map(|t| t.id).collect();
     if ids.is_empty() {
-        tracing::warn!("SOUL_PLAYER_AUTOPLAY set but the library is empty");
+        tracing::warn!("SOUL_AUDIO_PLAYER_AUTOPLAY set but the library is empty");
         return;
     }
     tracing::info!(tracks = ids.len(), "autoplay: starting the loaded library");
@@ -7300,7 +7333,7 @@ fn setup_art(s: &mut State, waker: Waker) {
     // Albums / Artists / an album / a playlist paints a skeleton and streams the heavy
     // O(library) build in, instead of stalling the UI thread on it.
     s.warmer.wire();
-    // A SOUL_PLAYER_FOLDER / demo launch loads the library synchronously BEFORE the window
+    // A SOUL_AUDIO_PLAYER_FOLDER / demo launch loads the library synchronously BEFORE the window
     // opens, so there is no deferred-scan completion to fire the first `rebind_library` that
     // builds the `MediaStore` over the live library (covers would stay unresolved -> blank).
     // Wire it now when a library is already present; a no-op for the normal deferred-scan
@@ -7661,7 +7694,7 @@ fn main() -> anyhow::Result<()> {
 
     // macOS: running from a disk image, Downloads or a translocated copy. Offer
     // to move into Applications (the window's first prompt), or do it right
-    // away when `SOUL_PLAYER_MOVE_TO_APPLICATIONS` asks (the release e2e).
+    // away when `SOUL_AUDIO_PLAYER_MOVE_TO_APPLICATIONS` asks (the release e2e).
     let move_offer = app_location::current().and_then(|(bundle, place)| {
         if place != app_location::Place::Installed {
             tracing::info!(bundle = %bundle.display(), ?place, "running outside Applications");
@@ -7747,23 +7780,23 @@ fn main() -> anyhow::Result<()> {
     // cold or large library never blocks the first paint (#102). The env/e2e path
     // stays synchronous, its testdata is tiny and the harness expects it loaded.
     let mut needs_startup_scan = false;
-    if std::env::var_os("SOUL_PLAYER_FOLDER").is_some() {
+    if std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER").is_some() {
         host.autoload_from_env()?;
         // e2e harness only (never set in normal use): start playing the loaded folder
         // from track 0, so OS-integration tests (Now Playing, media keys) can drive a
         // real playing app without UI clicks.
-        if std::env::var_os("SOUL_PLAYER_AUTOPLAY").is_some() {
+        if std::env::var_os("SOUL_AUDIO_PLAYER_AUTOPLAY").is_some() {
             let ids: Vec<u32> = host.views().iter().map(|t| t.id).collect();
             tracing::info!(
                 tracks = ids.len(),
-                "SOUL_PLAYER_AUTOPLAY: playing the loaded folder"
+                "SOUL_AUDIO_PLAYER_AUTOPLAY: playing the loaded folder"
             );
             host.send(soul_player_host::Command::PlayContext { ids, start: 0 });
         }
-    } else if std::env::var_os("SOUL_PLAYER_DEMO").is_some() {
+    } else if std::env::var_os("SOUL_AUDIO_PLAYER_DEMO").is_some() {
         // Dev-only visual check: skip restoring real sources (and the scan that
         // would overwrite the seeded demo library in the init hook below).
-        tracing::info!("SOUL_PLAYER_DEMO: skipping source restore, using the demo library");
+        tracing::info!("SOUL_AUDIO_PLAYER_DEMO: skipping source restore, using the demo library");
     } else {
         let saved = config::load_sources_with_enabled();
         if !saved.is_empty() {
@@ -7990,10 +8023,10 @@ fn main() -> anyhow::Result<()> {
             // Set from the start (not in the first-frame update that kicks the scan off): a
             // file that launched the app arrives during AppKit's launch, before that frame.
             s.startup_scan_pending = needs_startup_scan;
-            // Dev-only visual check (`SOUL_PLAYER_DEMO=1`): seed a synthetic library with
+            // Dev-only visual check (`SOUL_AUDIO_PLAYER_DEMO=1`): seed a synthetic library with
             // mixed-length album titles so the Albums grid can be eyeballed live without a
             // real music folder. Skips the startup scan so the seed is not clobbered.
-            if std::env::var_os("SOUL_PLAYER_DEMO").is_some() {
+            if std::env::var_os("SOUL_AUDIO_PLAYER_DEMO").is_some() {
                 seed_demo_library_mixed(&mut s);
                 s.route = Route::Albums;
                 s.startup_scan_pending = false;
@@ -8258,7 +8291,7 @@ fn main() -> anyhow::Result<()> {
     // never yanked away.
     updater::start(app.handle());
     // The dev-only hardware device manager's USB hotplug watch (debug builds, or
-    // SOUL_PLAYER_DEVICE_MANAGER set): feeds connect/disconnect into State.devices.
+    // SOUL_AUDIO_PLAYER_DEVICE_MANAGER set): feeds connect/disconnect into State.devices.
     devices::start(app.handle());
     // Persist completed loudness analyses OFF the pump thread. The subscriber below runs on the
     // backend's pump thread (under the fan-out lock), and `record_loudness*` does a blocking file

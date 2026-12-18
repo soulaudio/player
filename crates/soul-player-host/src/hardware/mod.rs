@@ -10,6 +10,7 @@
 //! in-process DFU flashing on this same transport.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_lite::StreamExt;
@@ -61,6 +62,36 @@ pub enum HardwareEvent {
     Connected(HardwareInfo, DeviceReport),
     /// A previously reported device went away.
     Disconnected(HardwareInfo),
+}
+
+/// Find the mount point of the device's SD card, which it presents as a USB mass-
+/// storage drive, so the library importer can write to it. Matches a *removable* disk
+/// whose total capacity is within ~10% of `expected_total_bytes` (the device's
+/// reported storage), which disambiguates it from other removable media such as the
+/// debug probe's own tiny drive or an unrelated USB stick. Returns the closest match,
+/// or `None` if nothing plausible is mounted (or `expected_total_bytes` is 0, since
+/// then it cannot be told apart from any other removable drive).
+pub fn find_device_drive(expected_total_bytes: u64) -> Option<PathBuf> {
+    if expected_total_bytes == 0 {
+        return None;
+    }
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let tolerance = expected_total_bytes / 10;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for disk in disks.list() {
+        let total = disk.total_space();
+        if !disk.is_removable() || total == 0 {
+            continue;
+        }
+        let diff = total.abs_diff(expected_total_bytes);
+        if diff > tolerance {
+            continue; // not this device's card; never write to an unrelated drive
+        }
+        if best.as_ref().is_none_or(|(d, _)| diff < *d) {
+            best = Some((diff, disk.mount_point().to_path_buf()));
+        }
+    }
+    best.map(|(_, mount)| mount)
 }
 
 /// Whether `(vid, pid)` is one of the watched `(vendor, product)` pairs.
@@ -215,5 +246,128 @@ mod tests {
         assert!(!key_matches(0x1209, 0x0002, &keys));
         assert!(!key_matches(0x2341, 0x0001, &keys));
         assert!(!key_matches(0x1209, 0x0001, &[]));
+    }
+
+    /// Hardware write-throughput benchmark for the device SD over USB MSC (#55). Prints
+    /// the negotiated USB link speed (the hard ceiling: Full-Speed is ~1 MB/s, High-
+    /// Speed ~20+ MB/s) and the MB/s of several host write strategies, so we can pick
+    /// the import's copy path from measurement rather than guesswork. Writes a few
+    /// dozen MB to `SOUL_IMPORT_DRIVE` (default `F:\`) under `soul-sd-bench\`, then
+    /// cleans up. Ignored by default; run it explicitly against a mounted device:
+    /// `cargo test -p soul-player-host sd_write_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "hardware: writes to the device SD (SOUL_IMPORT_DRIVE, default F:\\)"]
+    fn sd_write_benchmark() {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        // The negotiated link speed bounds everything (the STM32H7A3 only does USB HS
+        // with an external ULPI PHY; otherwise it falls back to FS ~1 MB/s).
+        if let Ok(list) = nusb::list_devices().wait() {
+            for d in list {
+                if d.vendor_id() == 0x1209 && d.product_id() == 0x0001 {
+                    println!("USB link speed: {:?}", d.speed());
+                }
+            }
+        }
+
+        const MB: usize = 1 << 20;
+        let payload_mb: usize = std::env::var("SOUL_SD_BENCH_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let drive = std::env::var("SOUL_IMPORT_DRIVE").unwrap_or_else(|_| "F:\\".into());
+        let dir = std::path::Path::new(&drive).join("soul-sd-bench");
+        std::fs::create_dir_all(&dir).expect("create bench dir on device");
+
+        // Prepare the source payload on the local disk (not timed).
+        let src = std::env::temp_dir().join("soul-sd-bench-src.bin");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            let block = vec![0xABu8; MB];
+            for _ in 0..payload_mb {
+                f.write_all(&block).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let total_mb = payload_mb as f64;
+        let mbps = |dur: std::time::Duration| total_mb / dur.as_secs_f64();
+
+        println!("payload: {payload_mb} MB -> {}", dir.display());
+
+        // A: std::fs::copy (buffered CopyFileExW).
+        {
+            let dest = dir.join("a_fscopy.bin");
+            let t = Instant::now();
+            std::fs::copy(&src, &dest).unwrap();
+            let d = t.elapsed();
+            println!("A fs::copy            : {:6.2} MB/s  ({d:?})", mbps(d));
+            std::fs::remove_file(&dest).ok();
+        }
+
+        // B: chunked read -> BufWriter write_all, at several buffer sizes, one sync at end.
+        for &buf_kb in &[256usize, 1024, 4096] {
+            let dest = dir.join(format!("b_{buf_kb}k.bin"));
+            let t = Instant::now();
+            {
+                let mut r = std::fs::File::open(&src).unwrap();
+                let mut w = std::io::BufWriter::with_capacity(
+                    buf_kb * 1024,
+                    std::fs::File::create(&dest).unwrap(),
+                );
+                let mut buf = vec![0u8; buf_kb * 1024];
+                loop {
+                    let n = r.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    w.write_all(&buf[..n]).unwrap();
+                }
+                w.flush().unwrap();
+                w.into_inner().unwrap().sync_all().unwrap();
+            }
+            let d = t.elapsed();
+            println!(
+                "B chunked {buf_kb:>4}K buf  : {:6.2} MB/s  ({d:?})",
+                mbps(d)
+            );
+            std::fs::remove_file(&dest).ok();
+        }
+
+        // C: double-buffered pipeline (reader thread || writer), 1 MB chunks.
+        {
+            let dest = dir.join("c_pipeline.bin");
+            let t = Instant::now();
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+                let src2 = src.clone();
+                let reader = std::thread::spawn(move || {
+                    let mut r = std::fs::File::open(&src2).unwrap();
+                    loop {
+                        let mut buf = vec![0u8; MB];
+                        let n = r.read(&mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.truncate(n);
+                        if tx.send(buf).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut w = std::fs::File::create(&dest).unwrap();
+                while let Ok(chunk) = rx.recv() {
+                    w.write_all(&chunk).unwrap();
+                }
+                w.sync_all().unwrap();
+                reader.join().unwrap();
+            }
+            let d = t.elapsed();
+            println!("C pipelined 1M rd||wr : {:6.2} MB/s  ({d:?})", mbps(d));
+            std::fs::remove_file(&dest).ok();
+        }
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

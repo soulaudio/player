@@ -60,7 +60,7 @@ fn start_playing(
     folder: &std::path::Path,
     exclusive: bool,
 ) -> (PlayerHandle, mpsc::Receiver<Observed>, SignalPath) {
-    let h = PlayerHandle::new(); // Device mode (SOUL_PLAYER_OFFLINE unset)
+    let h = PlayerHandle::new(); // Device mode (SOUL_AUDIO_PLAYER_OFFLINE unset)
     h.set_output_device(Some(device.to_string()));
     if exclusive {
         h.set_exclusive(true);

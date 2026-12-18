@@ -8,10 +8,13 @@
 //! `State.firmware_update`; the USB transport and checks live in `crate::devices`.
 #![forbid(unsafe_code)]
 
-use rune::{Align, Cursor, El, Icon, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, ScrollSpec, col, el, icon, row, text};
 
 use crate::State;
-use crate::devices::{ConnectedDevice, FirmwareCheck, FirmwareUpdate};
+use crate::devices::{
+    ConnectedDevice, DeviceTab, FirmwareCheck, FirmwareUpdate, FlashProgress, FlashState,
+    ImportProgress, ImportState, ImportSummary,
+};
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
 use crate::views::{dialog, icons};
@@ -39,14 +42,22 @@ pub(crate) fn overlay(s: &State, p: &Palette) -> Option<El> {
         )
         .child(close_x(p));
     let body = match connected {
-        Some(c) => connected_body(c, &s.firmware_update, p),
+        Some(c) => {
+            col()
+                .gap(space::LG)
+                .child(tab_bar(s.devices_tab, p))
+                .child(match s.devices_tab {
+                    DeviceTab::Info => info_body(c, &s.firmware_update, p),
+                    DeviceTab::Manage => manage_body(c, s, p),
+                })
+        }
         None => disconnected_body(p),
     };
-    let panel = dialog::card("device", dialog::W_MD, p)
+    let panel = dialog::card("device", dialog::W_XL, p)
         .child(header)
         .child(body);
     Some(dialog::scrim("device", panel, |s: &mut State| {
-        s.devices_open = false;
+        crate::devices::close_device_dialog(s);
     }))
 }
 
@@ -71,7 +82,7 @@ fn close_x(p: &Palette) -> El {
         .cursor(Cursor::Pointer)
         .hover(p.fg.alpha(fx::HOVER))
         .press(p.fg.alpha(fx::PRESS))
-        .on_press(|s: &mut State| s.devices_open = false)
+        .on_press(|s: &mut State| crate::devices::close_device_dialog(s))
         .child(icon(&icons::CLOSE, 16.0).color(p.text_secondary))
 }
 
@@ -93,14 +104,510 @@ fn disconnected_body(p: &Palette) -> El {
         )
 }
 
-/// The connected state: identity, then Firmware / Storage / Health sections.
-fn connected_body(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El {
+/// The Info / Manage tab bar (connected state only).
+fn tab_bar(active: DeviceTab, p: &Palette) -> El {
+    row()
+        .gap(space::LG)
+        .child(tab(
+            "Info",
+            active == DeviceTab::Info,
+            p,
+            |s: &mut State| {
+                s.devices_tab = DeviceTab::Info;
+            },
+        ))
+        .child(tab(
+            "Manage",
+            active == DeviceTab::Manage,
+            p,
+            |s: &mut State| {
+                s.devices_tab = DeviceTab::Manage;
+            },
+        ))
+}
+
+/// One tab: a filled pill when active, a faint hover tint when not, matching the
+/// Settings category tabs (`settings::category_item`).
+fn tab(label: &str, active: bool, p: &Palette, on: impl Fn(&mut State) + 'static) -> El {
+    let fg = if active { p.bg } else { p.text_secondary };
+    let item = el()
+        .key(format!("device-tab-{label}"))
+        .role("tab")
+        .label(label.to_string())
+        .focusable(true)
+        .px(space::MD)
+        .py(space::SM)
+        .radius(radius::MD)
+        .cursor(Cursor::Pointer)
+        .child(text(label.to_string()).font(type_::ITEM_STRONG).color(fg))
+        .on_press(on);
+    if active {
+        item.fill(p.primary)
+    } else {
+        item.hover(p.fg.alpha(0.07))
+    }
+}
+
+/// Info tab: identity, then Firmware / Storage / Health diagnostics (read-only), laid
+/// out as a responsive grid: each section grows to share the row and wraps to the next
+/// line when the dialog is too narrow to fit them side by side (a min width keeps each
+/// readable), so a wide dialog uses the space and a narrow one stacks.
+fn info_body(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El {
+    let cell = |child: El| col().grow(1.0).min_w(340.0).child(child);
+    row()
+        .gap(space::LG)
+        .flex_wrap()
+        .child(cell(identity_section(c, p)))
+        .child(cell(firmware_section(c, fw, p)))
+        .child(cell(storage_section(c, p)))
+        .child(cell(health_section(c, p)))
+}
+
+/// Manage tab: firmware update, and library / DSP import.
+fn manage_body(c: &ConnectedDevice, s: &State, p: &Palette) -> El {
     col()
-        .gap(space::MD)
-        .child(identity_section(c, p))
-        .child(firmware_section(c, fw, p))
-        .child(storage_section(c, p))
-        .child(health_section(c, p))
+        .gap(space::XL)
+        .child(firmware_manage(
+            c,
+            &s.firmware_update,
+            &s.flash,
+            s.scan_anim,
+            p,
+        ))
+        .child(import_manage(s, p))
+}
+
+/// Firmware-update block: installed version, update status, and the Update button.
+/// `anim` is the app's free-running `scan_anim` clock, driving the indeterminate
+/// phases of the flash progress bar.
+fn firmware_manage(
+    c: &ConnectedDevice,
+    fw: &FirmwareCheck,
+    flash: &FlashState,
+    anim: f32,
+    p: &Palette,
+) -> El {
+    col()
+        .gap(space::SM)
+        .child(section_header(&icons::CPU, "Firmware update", p))
+        .child(info_row("Installed".to_string(), firmware_version(c), p))
+        .child(firmware_update_status(fw, p))
+        .child(firmware_action(fw, flash, anim, p))
+}
+
+/// Library / DSP import (Phase 4): copy a music library onto the device's drive,
+/// rendering album art for its e-ink panel as it goes. DSP-profile import is a later
+/// phase (its button stays disabled).
+fn import_manage(s: &State, p: &Palette) -> El {
+    let mut body = col()
+        .gap(space::SM)
+        .child(section_header(&icons::DISK, "Library & DSP", p))
+        .child(
+            text(
+                "Import albums from your library onto this device. Album art is downscaled \
+                 and greyscaled for the e-ink display as it copies."
+                    .to_string(),
+            )
+            .font(type_::CAPTION)
+            .color(p.text_secondary)
+            .wrap(),
+        );
+
+    if let Some(status) = import_status(s, p) {
+        body = body.child(status);
+    }
+    // While an import runs, the live status above is the whole UI.
+    if matches!(s.import, ImportState::Running(_)) {
+        return body;
+    }
+
+    let albums = crate::devices::import_albums(s);
+    if albums.is_empty() {
+        return body.child(
+            text("Your library is empty; add music sources in Settings first.".to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .wrap(),
+        );
+    }
+    let total = albums.len();
+    let chosen = s.import_selection.len();
+    let query = s.import_search.text.to_lowercase();
+
+    // Axis switch (Albums / Artists) + the shared search box. The selection underneath
+    // is always album-keyed; the Artists axis just toggles an artist's albums as a group.
+    body = body
+        .child(axis_switch(s.import_axis, p))
+        .child(crate::views::library::search_box(
+            &s.import_search,
+            "device-import-search",
+            "Search albums or artists".to_string(),
+            p,
+            |st: &mut State| &mut st.import_search,
+        ));
+
+    // Build the visible rows and the key set the select-all toggle acts on, per axis.
+    let (visible_keys, list) = match s.import_axis {
+        crate::devices::ImportAxis::Albums => {
+            let visible: Vec<&crate::devices::ImportAlbum> = albums
+                .iter()
+                .filter(|a| {
+                    query.is_empty()
+                        || a.title.to_lowercase().contains(&query)
+                        || a.artist.to_lowercase().contains(&query)
+                })
+                .collect();
+            let keys: Vec<u32> = visible.iter().map(|a| a.key).collect();
+            let mut list = checklist_col("device-import-albums");
+            if visible.is_empty() {
+                list = list.child(no_match_line("albums", &s.import_search.text, p));
+            } else {
+                for a in &visible {
+                    list = list.child(album_row(a, s.import_selection.contains(&a.key), p));
+                }
+            }
+            (keys, list)
+        }
+        crate::devices::ImportAxis::Artists => {
+            let artists = crate::devices::import_artists(s);
+            let visible: Vec<&crate::devices::ImportArtist> = artists
+                .iter()
+                .filter(|ar| query.is_empty() || ar.name.to_lowercase().contains(&query))
+                .collect();
+            // The select-all set is the union of every visible artist's album keys.
+            let keys: Vec<u32> = visible
+                .iter()
+                .flat_map(|ar| ar.album_keys.iter().copied())
+                .collect();
+            let mut list = checklist_col("device-import-artists");
+            if visible.is_empty() {
+                list = list.child(no_match_line("artists", &s.import_search.text, p));
+            } else {
+                for (i, ar) in visible.iter().enumerate() {
+                    let state = crate::devices::import_selection_state(s, &ar.album_keys);
+                    list = list.child(artist_row(i, ar, state, p));
+                }
+            }
+            (keys, list)
+        }
+    };
+    let all_visible_selected =
+        !visible_keys.is_empty() && visible_keys.iter().all(|k| s.import_selection.contains(k));
+
+    // Header: select-all / clear (over what's visible), the album count, and Import.
+    body = body.child(
+        row()
+            .center_y()
+            .gap(space::MD)
+            .flex_wrap()
+            .child(select_all_toggle(visible_keys, all_visible_selected, p))
+            .child(
+                text(format!("{chosen} of {total} albums selected"))
+                    .font(type_::CAPTION)
+                    .color(p.text_secondary)
+                    .grow(1.0),
+            )
+            .child(import_selected_button(chosen, p)),
+    );
+
+    if let Some(meter) = capacity_meter(s, p) {
+        body = body.child(meter);
+    }
+
+    body.child(list).child(dialog::button(
+        "device-import-dsp",
+        "Import DSP profiles…".to_string(),
+        false,
+        false,
+        p,
+        |_s: &mut State| {},
+    ))
+}
+
+/// A scrollable, height-capped checklist column (album or artist rows), so the dialog
+/// stays a reasonable size no matter how large the library is.
+fn checklist_col(key: &str) -> El {
+    col()
+        .key(key.to_string())
+        .gap(space::XXS)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .max_h(260.0)
+        .min_h(0.0)
+}
+
+/// The empty-filter line shown when a search matches no rows on the current axis.
+fn no_match_line(axis_noun: &str, query: &str, p: &Palette) -> El {
+    text(format!("No {axis_noun} match \"{query}\""))
+        .font(type_::CAPTION)
+        .color(p.text_secondary)
+}
+
+/// The Albums / Artists axis switch: two pills choosing how the import checklist groups
+/// the library. The selection stays album-keyed either way.
+fn axis_switch(active: crate::devices::ImportAxis, p: &Palette) -> El {
+    use crate::devices::ImportAxis;
+    row()
+        .gap(space::XS)
+        .child(axis_pill(
+            "device-import-axis-albums",
+            "Albums",
+            active == ImportAxis::Albums,
+            p,
+            |s: &mut State| s.import_axis = ImportAxis::Albums,
+        ))
+        .child(axis_pill(
+            "device-import-axis-artists",
+            "Artists",
+            active == ImportAxis::Artists,
+            p,
+            |s: &mut State| s.import_axis = ImportAxis::Artists,
+        ))
+}
+
+/// One axis-switch pill: filled when active, a faint hover tint when not.
+fn axis_pill(
+    key: &str,
+    label: &str,
+    active: bool,
+    p: &Palette,
+    on: impl Fn(&mut State) + 'static,
+) -> El {
+    let fg = if active { p.bg } else { p.text_secondary };
+    let item = el()
+        .key(key.to_string())
+        .role("tab")
+        .label(label.to_string())
+        .focusable(true)
+        .px(space::MD)
+        .py(space::XS)
+        .radius(radius::MD)
+        .cursor(Cursor::Pointer)
+        .child(text(label.to_string()).font(type_::CAPTION).color(fg))
+        .on_press(on);
+    if active {
+        item.fill(p.primary)
+    } else {
+        item.hover(p.fg.alpha(0.07))
+    }
+}
+
+/// One artist checklist row: a tri-state box (none / some / all of the artist's albums
+/// selected), the artist name, and album + track counts. Pressing it selects all the
+/// artist's albums, or clears them when all are already selected.
+fn artist_row(
+    idx: usize,
+    ar: &crate::devices::ImportArtist,
+    state: crate::devices::SelectionState,
+    p: &Palette,
+) -> El {
+    use crate::devices::SelectionState;
+    let keys = ar.album_keys.clone();
+    let select = !matches!(state, SelectionState::All);
+    let (border, fill) = match state {
+        SelectionState::None => (p.border, p.card),
+        SelectionState::Some => (p.primary, p.muted),
+        SelectionState::All => (p.primary, p.primary),
+    };
+    let checkbox = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .border(1.0, border)
+        .fill(fill);
+    row()
+        .key(format!("device-artist-{idx}"))
+        .role("checkbox")
+        .label(ar.name.clone())
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(0.06))
+        .on_press(move |s: &mut State| crate::devices::set_import_albums(s, &keys, select))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(ar.name.clone()).font(type_::ITEM).color(p.fg)),
+        )
+        .child(
+            text(format!("{} albums · {} tracks", ar.albums, ar.tracks))
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        )
+}
+
+/// One album checklist row: a check box, the album title over its artist, and the
+/// track count. Pressing the row toggles the album in the import selection.
+fn album_row(a: &crate::devices::ImportAlbum, checked: bool, p: &Palette) -> El {
+    let key = a.key;
+    let checkbox = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .border(1.0, if checked { p.primary } else { p.border })
+        .fill(if checked { p.primary } else { p.card });
+    row()
+        .key(format!("device-album-{key}"))
+        .role("checkbox")
+        .label(format!("{} by {}", a.title, a.artist))
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(0.06))
+        .on_press(move |s: &mut State| crate::devices::toggle_import_album(s, key))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(a.title.clone()).font(type_::ITEM).color(p.fg))
+                .child(
+                    text(a.artist.clone())
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary),
+                ),
+        )
+        .child(
+            text(format!("{} tracks", a.tracks))
+                .font(type_::CAPTION)
+                .color(p.text_secondary),
+        )
+}
+
+/// The select-all / clear toggle, operating on the currently-visible (filtered) albums
+/// so it respects an active search. Disabled when nothing is visible.
+fn select_all_toggle(visible_keys: Vec<u32>, all_selected: bool, p: &Palette) -> El {
+    let label = if all_selected { "Clear" } else { "Select all" };
+    dialog::button(
+        "device-import-all",
+        label.to_string(),
+        false,
+        !visible_keys.is_empty(),
+        p,
+        move |s: &mut State| crate::devices::set_import_albums(s, &visible_keys, !all_selected),
+    )
+}
+
+/// A capacity line + bar: the selection's estimated size against the device's free
+/// space. `None` when nothing is selected or the device reported no free figure.
+fn capacity_meter(s: &State, p: &Palette) -> Option<El> {
+    if s.import_selection.is_empty() {
+        return None;
+    }
+    let est = crate::devices::import_estimated_bytes(s);
+    let free = s
+        .devices
+        .connected()
+        .and_then(|d| d.report.storage)
+        .and_then(|st| st.free())?;
+    let fits = est <= free;
+    let frac = if free > 0 {
+        (est as f32 / free as f32).min(1.0)
+    } else {
+        1.0
+    };
+    let label = if fits {
+        format!(
+            "~{} selected, {} free",
+            format_bytes(est),
+            format_bytes(free)
+        )
+    } else {
+        format!(
+            "~{} selected, {} free (may not fit)",
+            format_bytes(est),
+            format_bytes(free)
+        )
+    };
+    Some(
+        col()
+            .gap(space::XXS)
+            .child(text(label).font(type_::CAPTION).color(if fits {
+                p.text_secondary
+            } else {
+                p.danger
+            }))
+            .child(fullness_bar(frac, p)),
+    )
+}
+
+/// The button that imports the checked albums; disabled until at least one is checked.
+fn import_selected_button(chosen: usize, p: &Palette) -> El {
+    let label = if chosen == 0 {
+        "Import".to_string()
+    } else if chosen == 1 {
+        "Import 1 album".to_string()
+    } else {
+        format!("Import {chosen} albums")
+    };
+    dialog::button(
+        "device-import-lib",
+        label,
+        true,
+        chosen > 0,
+        p,
+        |s: &mut State| crate::devices::import_library(s),
+    )
+}
+
+/// The live import status under the description, or `None` when idle: an indeterminate
+/// bar while scanning, a byte-accurate determinate bar while copying, and a summary
+/// line (or error) when done.
+fn import_status(s: &State, p: &Palette) -> Option<El> {
+    match &s.import {
+        ImportState::Idle => None,
+        ImportState::Running(ImportProgress::Scanning) => Some(
+            dialog::progress_bar_indeterminate(s.scan_anim, "Scanning library…".to_string(), p)
+                .key("device-import-progress"),
+        ),
+        ImportState::Running(ImportProgress::Copying {
+            done_files,
+            total_files,
+            done_bytes,
+            total_bytes,
+        }) => {
+            let frac = if *total_bytes > 0 {
+                *done_bytes as f32 / *total_bytes as f32
+            } else {
+                0.0
+            };
+            let label = format!(
+                "Copying {done_files} / {total_files} files · {} / {}",
+                format_bytes(*done_bytes),
+                format_bytes(*total_bytes),
+            );
+            Some(dialog::progress_bar(frac, label, p).key("device-import-progress"))
+        }
+        ImportState::Running(ImportProgress::Done(sum)) | ImportState::Succeeded(sum) => {
+            Some(import_done_line(sum, p))
+        }
+        ImportState::Failed(e) => Some(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap()),
+    }
+}
+
+/// The post-import summary line: files + covers written, and how many were already on
+/// the device (a resumed or repeat import), so a re-run reads as "nothing to do" rather
+/// than looking like it copied zero by mistake.
+fn import_done_line(sum: &ImportSummary, p: &Palette) -> El {
+    let mut msg = format!(
+        "Imported {} files ({} covers) to the device",
+        sum.files, sum.covers
+    );
+    if sum.skipped > 0 {
+        msg.push_str(&format!(", {} already present", sum.skipped));
+    }
+    text(msg).font(type_::CAPTION).color(p.online).wrap()
 }
 
 /// Manufacturer and serial, as plain identity rows (no section header).
@@ -119,7 +626,7 @@ fn identity_section(c: &ConnectedDevice, p: &Palette) -> El {
     rows
 }
 
-/// Firmware section: a CPU-icon header, the version, and the update status.
+/// Firmware section (Info tab): a CPU-icon header, the version, and the update status.
 fn firmware_section(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El {
     col()
         .gap(space::SM)
@@ -130,6 +637,159 @@ fn firmware_section(c: &ConnectedDevice, fw: &FirmwareCheck, p: &Palette) -> El 
             p,
         ))
         .child(firmware_update_status(fw, p))
+}
+
+/// The firmware-update action (Manage tab): a prominent Update button, live progress,
+/// or the result. The image source is `SOUL_AUDIO_PLAYER_FIRMWARE_IMAGE` (see
+/// `crate::devices::flash_firmware`); the shipped flow downloads the GitHub release asset.
+fn firmware_action(fw: &FirmwareCheck, flash: &FlashState, anim: f32, p: &Palette) -> El {
+    match flash {
+        FlashState::Flashing(progress) => flash_progress(progress, anim, p),
+        FlashState::Succeeded => {
+            badge(p.online, "Update complete, device rebooting".to_string(), p)
+        }
+        FlashState::Failed(msg) => {
+            let mut c = col().gap(space::SM).child(
+                text(msg.clone())
+                    .font(type_::CAPTION)
+                    .color(p.danger)
+                    .wrap(),
+            );
+            if let Some((_version, url)) = available_url(fw) {
+                c = c.child(row().child(update_button("Retry update".to_string(), url, p)));
+            }
+            c
+        }
+        // Idle: offer the update only when the check found a newer release WITH an
+        // installable image. Up-to-date / no-release / still-checking is conveyed by
+        // `firmware_update_status`, so there is no button then.
+        FlashState::Idle => match available_url(fw) {
+            Some((version, url)) => {
+                row().child(update_button(format!("Update to {version}"), url, p))
+            }
+            None => col(),
+        },
+    }
+}
+
+/// `(version, asset_url)` when the update check found a newer release that ships an
+/// installable firmware image; `None` otherwise (up to date, no release, still checking,
+/// or a release with no `.bin` asset).
+fn available_url(fw: &FirmwareCheck) -> Option<(String, String)> {
+    match fw {
+        FirmwareCheck::Done(FirmwareUpdate::Available {
+            version,
+            asset_url: Some(url),
+            ..
+        }) => Some((version.clone(), url.clone())),
+        _ => None,
+    }
+}
+
+/// The Update button: downloads the release's firmware image and flashes it over DFU.
+fn update_button(label: String, url: String, p: &Palette) -> El {
+    dialog::button(
+        "device-flash",
+        label,
+        true,
+        true,
+        p,
+        move |s: &mut State| {
+            crate::devices::flash_firmware(s, url.clone());
+        },
+    )
+}
+
+/// The full flash progress UI: a four-step indicator (Download, Reboot, Flash, Finish)
+/// over a progress bar that is determinate where a byte count exists (downloading the
+/// release, writing the image) and an animated indeterminate sweep for the phases with
+/// no measurable ETA (rebooting into the updater, waiting for re-enumeration, applying
+/// the A/B swap). A caution line reminds the user not to unplug mid-update.
+fn flash_progress(progress: &FlashProgress, anim: f32, p: &Palette) -> El {
+    let det = |done: u64, total: u64, label: String| {
+        if total > 0 {
+            dialog::progress_bar(done as f32 / total as f32, label, p)
+        } else {
+            dialog::progress_bar_indeterminate(anim, label, p)
+        }
+    };
+    let (step, bar) = match progress {
+        FlashProgress::Fetching { done, total } => (
+            0,
+            det(
+                *done,
+                *total,
+                format!(
+                    "Downloading firmware… {} / {}",
+                    format_bytes(*done),
+                    format_bytes(*total)
+                ),
+            ),
+        ),
+        FlashProgress::Detaching => (
+            1,
+            dialog::progress_bar_indeterminate(anim, "Rebooting into updater…".to_string(), p),
+        ),
+        FlashProgress::WaitingForDfu => (
+            1,
+            dialog::progress_bar_indeterminate(anim, "Waiting for device…".to_string(), p),
+        ),
+        FlashProgress::Downloading { done, total } => (
+            2,
+            det(
+                *done as u64,
+                *total as u64,
+                format!(
+                    "Writing image… {} / {}",
+                    format_bytes(*done as u64),
+                    format_bytes(*total as u64)
+                ),
+            ),
+        ),
+        FlashProgress::Finishing => (
+            3,
+            dialog::progress_bar_indeterminate(
+                anim,
+                "Applying update, device rebooting…".to_string(),
+                p,
+            ),
+        ),
+    };
+    col()
+        .key("device-flash-progress")
+        .gap(space::SM)
+        .child(flash_steps(step, p))
+        .child(bar)
+        .child(
+            text("Keep the device connected until this finishes.".to_string())
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .wrap(),
+        )
+}
+
+/// The four-step flash indicator: a labelled dot per phase, coloured done / active /
+/// pending, so the user can see where a multi-minute update is in its sequence.
+fn flash_steps(active: usize, p: &Palette) -> El {
+    const LABELS: [&str; 4] = ["Download", "Reboot", "Flash", "Finish"];
+    let mut r = row().center_y().gap(space::MD).flex_wrap();
+    for (i, label) in LABELS.iter().enumerate() {
+        let (dot, fg) = if i < active {
+            (p.online, p.text_secondary)
+        } else if i == active {
+            (p.primary, p.fg)
+        } else {
+            (p.border, p.text_secondary)
+        };
+        r = r.child(
+            row()
+                .center_y()
+                .gap(space::XS)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                .child(text((*label).to_string()).font(type_::CAPTION).color(fg)),
+        );
+    }
+    r
 }
 
 /// Storage section: a disk-icon header, then total / used with a fullness bar, or

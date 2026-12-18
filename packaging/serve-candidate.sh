@@ -9,7 +9,7 @@
 #
 # Env: VERSION, PREVIOUS (tag or version, may be empty), ASSETS (glob of the
 # previous release's files this leg installs), GH_TOKEN. Exports
-# SOUL_PLAYER_INSTALL_URL and SOUL_PLAYER_RELEASES_URL to later steps.
+# SOUL_AUDIO_PLAYER_INSTALL_URL and SOUL_AUDIO_PLAYER_RELEASES_URL to later steps.
 set -euo pipefail
 : "${VERSION:?}"
 prev=${PREVIOUS#v}
@@ -34,6 +34,6 @@ got=$(curl -fsS "http://127.0.0.1:$port/latest/download/latest.json" | jq -r .ve
 [ "${got#v}" = "$VERSION" ] || { echo "::error::the candidate's latest.json says $got, expected $VERSION"; exit 1; }
 find "$root" -type f | sed "s|$root/||" | sort
 {
-  echo "SOUL_PLAYER_INSTALL_URL=http://127.0.0.1:$port/install.sh"
-  echo "SOUL_PLAYER_RELEASES_URL=http://127.0.0.1:$port"
+  echo "SOUL_AUDIO_PLAYER_INSTALL_URL=http://127.0.0.1:$port/install.sh"
+  echo "SOUL_AUDIO_PLAYER_RELEASES_URL=http://127.0.0.1:$port"
 } >>"$GITHUB_ENV"

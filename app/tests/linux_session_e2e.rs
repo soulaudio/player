@@ -108,12 +108,12 @@ impl App {
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env("XDG_STATE_HOME", home.path().join("state"))
             .env("XDG_CACHE_HOME", home.path().join("cache"))
-            .env("SOUL_PLAYER_FOLDER", library)
+            .env("SOUL_AUDIO_PLAYER_FOLDER", library)
             // Never let a test hit the update endpoint.
-            .env("SOUL_PLAYER_NO_UPDATE", "1")
+            .env("SOUL_AUDIO_PLAYER_NO_UPDATE", "1")
             .env("RUNE_PERF_WARN", "0");
         if autoplay {
-            cmd.env("SOUL_PLAYER_AUTOPLAY", "1");
+            cmd.env("SOUL_AUDIO_PLAYER_AUTOPLAY", "1");
         }
         let child = cmd.spawn().expect("spawn the player binary");
         Self { child, home }

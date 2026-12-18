@@ -3037,6 +3037,20 @@ settings.minimizeToTrayDesc:
   zh: '关闭窗口时让 Soul Audio Player 继续运行和播放，而不是退出。'
   cs: 'Při zavření okna nechá Soul Audio Player běžet a hrát dál, místo ukončení.'
   ja: 'ウィンドウを閉じたときに終了せず、Soul Audio Player を実行したまま再生を続けます。'
+settings.hideDeviceManager:
+  en: 'Hide the Devices button'
+  de: 'Geräte-Schaltfläche ausblenden'
+  es: 'Ocultar el botón Dispositivos'
+  zh: '隐藏"设备"按钮'
+  cs: 'Skrýt tlačítko Zařízení'
+  ja: 'デバイスボタンを非表示にする'
+settings.hideDeviceManagerDesc:
+  en: 'Remove the developer-only Devices button from the sidebar. The device manager stays active; this only hides the button.'
+  de: 'Entfernt die nur für Entwickler sichtbare Geräte-Schaltfläche aus der Seitenleiste. Der Geräte-Manager bleibt aktiv, nur die Schaltfläche wird ausgeblendet.'
+  es: 'Quita el botón Dispositivos (solo para desarrolladores) de la barra lateral. El gestor de dispositivos sigue activo; esto solo oculta el botón.'
+  zh: '从侧边栏移除仅供开发者使用的"设备"按钮。设备管理器仍处于活动状态，这只会隐藏按钮。'
+  cs: 'Odebere ze sidebaru tlačítko Zařízení určené jen pro vývojáře. Správce zařízení zůstává aktivní, skryje se pouze tlačítko.'
+  ja: '開発者専用のデバイスボタンをサイドバーから削除します。デバイスマネージャーは引き続き有効で、ボタンのみが非表示になります。'
 settings.language:
   en: 'Language'
   de: 'Sprache'

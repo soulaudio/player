@@ -359,9 +359,10 @@ fn settings_footer(s: &State, p: &Palette, mode: SidebarMode) -> El {
             }
         });
     // The dev-only hardware device manager button, immediately next to the gear.
-    // Hidden in shipped releases (see `crate::devices::enabled`); the glyph tints
-    // primary while its dialog is open.
-    if crate::devices::enabled() {
+    // Hidden in shipped releases (see `crate::devices::enabled`) and when the
+    // developer has hidden it via Settings → Appearance; the glyph tints primary
+    // while its dialog is open.
+    if crate::devices::enabled() && !s.hide_device_manager {
         footer = footer.child(
             el().key("nav-device")
                 .role("button")

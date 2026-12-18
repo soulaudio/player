@@ -28,6 +28,11 @@ use crate::ui::{fx, radius, space, type_};
 /// themselves.
 pub const W_SM: f32 = 380.0;
 pub const W_MD: f32 = 460.0;
+/// The widest tier: the device manager's tabbed panes (diagnostics grid, firmware,
+/// the library-import checklist), which benefit from using more of a roomy window.
+/// Like the others it is a MAXIMUM: the panel grows toward it and shrinks to fit a
+/// narrow window.
+pub const W_XL: f32 = 920.0;
 
 /// The dim behind every modal (CSS-ish 45 % black), one value so dialogs don't
 /// each pick their own.
@@ -217,4 +222,85 @@ pub fn labeled_field(label: String, input: El, p: &Palette) -> El {
         .gap(space::XS)
         .child(text(label).font(type_::CAPTION).color(p.text_secondary))
         .child(field(input, p))
+}
+
+/// Height of the progress-bar rail, matching the diagnostics fullness bar.
+const BAR_H: f32 = 6.0;
+
+/// A determinate progress bar: a caption line (label on the left, percent on the
+/// right) over a filled track. `frac` is clamped to `0.0..=1.0`. The device dialog's
+/// library import and firmware flash render their byte/step progress with this, so a
+/// long operation reads the same way everywhere.
+pub fn progress_bar(frac: f32, label: String, p: &Palette) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+    col()
+        .w_full()
+        .gap(space::XS)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::SM)
+                .child(
+                    text(label)
+                        .font(type_::CAPTION)
+                        .color(p.text_secondary)
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(
+                    text(format!("{pct}%"))
+                        .font(type_::CAPTION.mono())
+                        .color(p.text_secondary),
+                ),
+        )
+        .child(bar_track(frac, p))
+}
+
+/// The filled rail used by [`progress_bar`]: a muted track with an accent fill of
+/// `frac` of the width (flex weights, so it scales with the dialog).
+fn bar_track(frac: f32, p: &Palette) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    row()
+        .w_full()
+        .h(BAR_H)
+        .radius(radius::XS)
+        .fill(p.muted)
+        .child(el().grow(frac).radius(radius::XS).fill(p.primary))
+        .child(el().grow(1.0 - frac))
+}
+
+/// An indeterminate progress bar for a phase whose duration is unknown (waiting for
+/// the device to re-enumerate, applying a firmware swap). A short accent segment
+/// sweeps back and forth across the rail, its position driven by `phase` (the app's
+/// free-running `scan_anim` clock, in seconds). Honest about having no ETA while still
+/// signalling that work is ongoing. Keep the frame clock ticking (see
+/// `state_ops::spectrum_poll`) so it animates.
+pub fn progress_bar_indeterminate(phase: f32, label: String, p: &Palette) -> El {
+    // A segment ~30% of the rail, ping-ponging so it eases at each end (a triangle
+    // wave over `t`), completing a there-and-back sweep roughly every 1.6 s.
+    const SEG: f32 = 0.30;
+    let t = (phase * 0.6).rem_euclid(1.0);
+    let tri = 1.0 - (2.0 * t - 1.0).abs();
+    let lead = (tri * (1.0 - SEG)).clamp(0.0, 1.0 - SEG);
+    col()
+        .w_full()
+        .gap(space::XS)
+        .child(
+            text(label)
+                .font(type_::CAPTION)
+                .color(p.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(BAR_H)
+                .radius(radius::XS)
+                .fill(p.muted)
+                .child(el().grow(lead))
+                .child(el().grow(SEG).radius(radius::XS).fill(p.primary))
+                .child(el().grow(1.0 - lead - SEG)),
+        )
 }

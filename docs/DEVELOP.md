@@ -98,5 +98,5 @@ cargo build --release
 
 `grid-playing` is the one the README uses: a synthetic 20-album library (no files
 needed) with playback running and a populated queue. `grid` is the same library at
-rest. Point `SOUL_PLAYER_FOLDER` at a real library and use `--scene albums` to shoot
+rest. Point `SOUL_AUDIO_PLAYER_FOLDER` at a real library and use `--scene albums` to shoot
 real covers. The scene table is in `app/src/main.rs`.

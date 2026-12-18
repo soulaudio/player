@@ -28,7 +28,7 @@ $ExeName = 'soul-audio-player.exe'
 $Data = Join-Path $env:APPDATA 'soul-audio-player'
 $LocalData = Join-Path $env:LOCALAPPDATA 'soul-audio-player'
 $Marker = Join-Path $Data 'user-data.marker'
-$env:SOUL_PLAYER_NO_UPDATE = '1'   # the launched app must not update itself mid-test
+$env:SOUL_AUDIO_PLAYER_NO_UPDATE = '1'   # the launched app must not update itself mid-test
 
 function Fail([string]$m) { Write-Host "FAIL: $m"; exit 1 }
 function Ok([string]$m) { Write-Host "ok: $m" }

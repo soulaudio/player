@@ -47,6 +47,63 @@ fn rust_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
     }
 }
 
+/// Every text-ish tracked file (source, scripts, CI, docs) under `dir`, recursively,
+/// skipping build/VCS output dirs. Used by the naming gate below.
+fn text_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if matches!(
+                name,
+                "target" | ".git" | "node_modules" | "dist" | "build" | ".next" | "out"
+            ) {
+                continue;
+            }
+            text_sources(&path, out);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("rs" | "sh" | "ps1" | "py" | "yml" | "yaml" | "mjs" | "js" | "ts" | "toml" | "md")
+        ) {
+            out.push(path);
+        }
+    }
+}
+
+/// Naming convention: the product is "Soul Audio Player", so env vars and
+/// identifiers use the full `SOUL_AUDIO_PLAYER_*`, never the abbreviated form that
+/// drifted in early. This gate fails the build if the short form reappears anywhere
+/// in tracked source, scripts, CI, packaging, or docs. The banned token is built at
+/// runtime so this test file does not itself contain the literal.
+#[test]
+fn env_vars_use_the_full_soul_audio_player_name() {
+    let banned = format!("SOUL_{}", "PLAYER");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
+        .expect("repo root resolves from crates/soul-player-host");
+    let mut files = Vec::new();
+    text_sources(&root, &mut files);
+
+    let offenders: Vec<String> = files
+        .iter()
+        .filter(|f| std::fs::read_to_string(f).is_ok_and(|s| s.contains(&banned)))
+        .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+        .collect();
+
+    assert!(
+        offenders.is_empty(),
+        "the abbreviated `{banned}` must not appear in tracked source / scripts / CI / \
+         docs: use the full `SOUL_AUDIO_PLAYER` (product: Soul Audio Player). \
+         Offending files:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
 #[test]
 fn hardware_slice_runs_no_external_process() {
     let hardware = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -233,7 +233,7 @@ def install_check(version: str, env: dict) -> None:
         raise Failed("the installed app isn't quarantined: users would get a different app")
     exe = APP / "Contents" / "MacOS" / pb("CFBundleExecutable")
     subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(APP)], check=False)
-    p = subprocess.Popen([str(exe)], env=dict(env, SOUL_PLAYER_NO_UPDATE="1"),
+    p = subprocess.Popen([str(exe)], env=dict(env, SOUL_AUDIO_PLAYER_NO_UPDATE="1"),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(10)
     if p.poll() is not None:

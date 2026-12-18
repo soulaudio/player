@@ -195,7 +195,7 @@ class AppEnv:
         self.home = root / f"home-{name}"
         self.home.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
-        env["SOUL_PLAYER_NO_UPDATE"] = "1"
+        env["SOUL_AUDIO_PLAYER_NO_UPDATE"] = "1"
         env["RUST_LOG"] = "info"
         if not IS_WIN:
             env["HOME"] = str(self.home)
@@ -416,7 +416,7 @@ def snap(inst: Install, env: AppEnv, out: Path, name: str, scene: str | None, li
     args = [str(inst.exe), "--snap", str(png), "--size", "1000x640"]
     if scene:
         args += ["--scene", scene]
-    e = dict(env.env, SOUL_PLAYER_FOLDER=str(library))
+    e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library))
     r = subprocess.run(args, env=e, timeout=180, capture_output=True, text=True)
     check(r.returncode == 0, f"--snap {name} exited {r.returncode}\n{r.stdout}\n{r.stderr}")
     ok(f"rendered {name}: {png_check(png, 1000, 640)}")
@@ -430,7 +430,7 @@ def live_run(
     `require_log=False` for previous releases that may predate file logging (< 0.4):
     their log is checked only if they wrote one."""
     mark = env.log_mark()
-    e = dict(env.env, SOUL_PLAYER_FOLDER=str(library), SOUL_PLAYER_AUTOPLAY="1")
+    e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library), SOUL_AUDIO_PLAYER_AUTOPLAY="1")
     # On macOS, delivering SIGTERM occasionally races the app's signal handler and
     # the process is killed by the signal (status -15) instead of quitting cleanly
     # (0). It succeeds the large majority of the time, so retry a clean quit a few
@@ -538,8 +538,8 @@ def check_update_detected(inst: Install, env: AppEnv, manifest: Path, new_versio
     try:
         mark = env.log_mark()
         _Quiet.requests.clear()
-        e = dict(env.env, SOUL_PLAYER_FOLDER=str(library), SOUL_PLAYER_UPDATE_ENDPOINT=f"{base}/latest.json")
-        e.pop("SOUL_PLAYER_NO_UPDATE", None)
+        e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library), SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT=f"{base}/latest.json")
+        e.pop("SOUL_AUDIO_PLAYER_NO_UPDATE", None)
         p = subprocess.Popen([str(inst.exe)], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Proof the check ran and accepted the manifest: the app logs "update available
         # <version>" (0.4+). Releases that predate file logging can only show that they
@@ -757,9 +757,9 @@ def auto_update(
     mark_stale(inst)
     check(is_stale(inst), "could not tag the installed build")
     mark = env.log_mark()
-    e = dict(env.env, SOUL_PLAYER_FOLDER=str(library), SOUL_PLAYER_AUTOPLAY="1",
-             SOUL_PLAYER_UPDATE_ENDPOINT=offer.endpoint, SOUL_PLAYER_AUTO_INSTALL_UPDATE="1")
-    e.pop("SOUL_PLAYER_NO_UPDATE", None)
+    e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library), SOUL_AUDIO_PLAYER_AUTOPLAY="1",
+             SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT=offer.endpoint, SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE="1")
+    e.pop("SOUL_AUDIO_PLAYER_NO_UPDATE", None)
     console = env.home / f"console-update-{time.monotonic_ns()}.txt"
     with open(console, "wb") as out:
         p = subprocess.Popen([str(inst.exe)], env=e, stdout=out, stderr=subprocess.STDOUT)
@@ -834,7 +834,7 @@ def auto_update(
             f"relaunched its own (now absent) path, so there is no auto-restart "
             f"across this one upgrade")
         mark2 = env.log_mark()
-        q = subprocess.Popen([str(moved)], env=dict(env.env, SOUL_PLAYER_FOLDER=str(library)),
+        q = subprocess.Popen([str(moved)], env=dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library)),
                              stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         try:
             got = None
@@ -925,11 +925,11 @@ def graceful_quit(p: subprocess.Popen, timeout: int = 60, apple_event: bool = Fa
 
 def launch_with_updater(inst: Install, env: AppEnv, library: Path, offer: UpdateServer,
                         interval: int | None = None) -> tuple[subprocess.Popen, dict, Path]:
-    e = dict(env.env, SOUL_PLAYER_FOLDER=str(library), SOUL_PLAYER_AUTOPLAY="1",
-             SOUL_PLAYER_UPDATE_ENDPOINT=offer.endpoint)
-    e.pop("SOUL_PLAYER_NO_UPDATE", None)
+    e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library), SOUL_AUDIO_PLAYER_AUTOPLAY="1",
+             SOUL_AUDIO_PLAYER_UPDATE_ENDPOINT=offer.endpoint)
+    e.pop("SOUL_AUDIO_PLAYER_NO_UPDATE", None)
     if interval:
-        e["SOUL_PLAYER_UPDATE_INTERVAL_SECS"] = str(interval)
+        e["SOUL_AUDIO_PLAYER_UPDATE_INTERVAL_SECS"] = str(interval)
     mark = env.log_mark()
     console = env.home / f"console-sched-{time.monotonic_ns()}.txt"
     with open(console, "wb") as out:
@@ -1067,8 +1067,8 @@ def move_from_dmg(installer: Path, work: Path, library: Path, version: str) -> N
     new_pid = None
     try:
         exe = next((mnt / f"{APP_NAME}.app" / "Contents" / "MacOS").iterdir())
-        e = dict(env.env, SOUL_PLAYER_FOLDER=str(library), SOUL_PLAYER_MOVE_TO_APPLICATIONS="1",
-                 SOUL_PLAYER_APPLICATIONS_DIR=str(apps))
+        e = dict(env.env, SOUL_AUDIO_PLAYER_FOLDER=str(library), SOUL_AUDIO_PLAYER_MOVE_TO_APPLICATIONS="1",
+                 SOUL_AUDIO_PLAYER_APPLICATIONS_DIR=str(apps))
         mark = env.log_mark()
         # Output to a file, not a pipe: the moved copy it starts inherits the
         # handles, and a pipe would stay open until that one exits too.
@@ -1336,7 +1336,7 @@ def bump_patch(v: str) -> str:
 
 
 def supports_auto_install(version: str) -> bool:
-    """`SOUL_PLAYER_AUTO_INSTALL_UPDATE` and the pid on the startup line arrived after 0.3."""
+    """`SOUL_AUDIO_PLAYER_AUTO_INSTALL_UPDATE` and the pid on the startup line arrived after 0.3."""
     return semver(version) > (0, 3, 0)
 
 

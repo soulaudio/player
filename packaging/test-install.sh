@@ -10,8 +10,8 @@
 # other asset was fine; this is what notices.
 #
 # Before a release is published, the release workflow points the same test at
-# a local mirror of the candidate (SOUL_PLAYER_INSTALL_URL for the script,
-# SOUL_PLAYER_RELEASES_URL for the releases), so a release whose installer path
+# a local mirror of the candidate (SOUL_AUDIO_PLAYER_INSTALL_URL for the script,
+# SOUL_AUDIO_PLAYER_RELEASES_URL for the releases), so a release whose installer path
 # is broken never goes out.
 #
 # Usage, inside the target system:
@@ -36,7 +36,7 @@ set -eu
 MODE=${1:?usage: test-install.sh <deb|rpm|appimage|macos|refuse> [version] [previous]}
 WANT=${2:-}
 PREV=${3:-}
-URL=${SOUL_PLAYER_INSTALL_URL:-https://player.soulaudio.co/install.sh}
+URL=${SOUL_AUDIO_PLAYER_INSTALL_URL:-https://player.soulaudio.co/install.sh}
 
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
@@ -110,7 +110,7 @@ installed_version() {
 # Releases before 0.4.7 opened a window for --version, so only the version
 # under test is asked.
 check_runs() {
-	if [ -n "${SOUL_PLAYER_SKIP_RUN_CHECK:-}" ]; then
+	if [ -n "${SOUL_AUDIO_PLAYER_SKIP_RUN_CHECK:-}" ]; then
 		ok "skipping the run check (asked for)"
 		return 0
 	fi
@@ -187,8 +187,8 @@ check_removed() {
 # and a bundle that is damaged in a way --version cannot see (resources,
 # frameworks, Info.plist) dies here.
 check_launches() {
-	[ "$MODE" = macos ] && [ -z "${SOUL_PLAYER_SKIP_RUN_CHECK:-}" ] || return 0
-	SOUL_PLAYER_NO_UPDATE=1 "$(exe)" >/dev/null 2>&1 &
+	[ "$MODE" = macos ] && [ -z "${SOUL_AUDIO_PLAYER_SKIP_RUN_CHECK:-}" ] || return 0
+	SOUL_AUDIO_PLAYER_NO_UPDATE=1 "$(exe)" >/dev/null 2>&1 &
 	pid=$!
 	sleep 8
 	kill -0 "$pid" 2>/dev/null || fail "the app exited at launch"

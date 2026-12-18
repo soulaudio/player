@@ -86,7 +86,7 @@ notify-debouncer-full = "0.4"
 # Capped at 0.38 deliberately: sysinfo 0.39+ raises its MSRV to rustc 1.95,
 # above this workspace's pinned 1.93.1 toolchain. Bump past 0.38 only together
 # with the toolchain pin.
-sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 # Blocking HTTP client for the remote-source client: auth, index fetch, and
 # track download all happen synchronously on the loader's thread.
 reqwest = { version = "0.12", features = ["blocking", "json"] }
@@ -138,6 +138,18 @@ nusb = "0.2"
 # without a full async runtime. Pure Rust; keeps the no-external-toolchain
 # invariant intact.
 futures-lite = "2"
+# In-process DFU firmware flashing (#103 Phase 3b, ADR 0020): the pure-Rust DFU
+# host that downloads a new firmware image to the Listener's bootloader over USB.
+# dfu-nusb 0.2 is built on nusb 0.2 (same as above) + dfu-core 0.11, no libusb,
+# no dfu-util, so the no-external-toolchain invariant holds for flashing too.
+dfu-nusb = "0.2"
+dfu-core = "0.11"
+# A Tokio runtime for the DFU flash path only. nusb's Windows (WinUSB) backend runs
+# some interface operations (set_alt_setting, which dfu-nusb's open awaits) via
+# tokio::spawn_blocking, which panics without a runtime in context. tokio is already
+# linked transitively through nusb; this makes it nameable so firmware_flash can hold
+# a runtime for the DFU phase. rt-multi-thread matches the runtime it builds.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # The shared device vendor USB protocol (#105). TEMPORARY local path dep for the
 # device-manager end-to-end bring-up (Phase 2c): before this branch merges the
 # crate moves to its shared home (soulaudio/core or a dedicated repo) and this
@@ -193,4 +205,12 @@ axum = "0.7"
 # device-free; the shipped host never enables it. Same self-dependency trick
 # `soul-audio-desktop`'s own Cargo.toml uses to reach its fake HAL in its tests.
 soul-audio-desktop = { git = "https://github.com/soulaudio/core", branch = "main", features = ["test-util"] }
+
+# cargo-machete can't see dependencies used only through inferred types. dfu-core
+# provides the `DfuSync` that `dfu-nusb`'s `into_sync_dfu()` returns, and whose
+# `download_from_slice` / `with_progress` the flasher calls; it is never named in
+# source, so machete reports it unused. Kept as a direct dependency to pin the
+# dfu-core 0.11 that dfu-nusb 0.2 builds on (see `firmware_flash`).
+[package.metadata.cargo-machete]
+ignored = ["dfu-core"]
 

@@ -679,7 +679,7 @@ pub(crate) fn scene_grid_z200(s: &mut State) {
     s.ui_zoom = 2.0;
 }
 /// Albums at 150 %/200 % zoom over the *loaded* library (no seed): pair with
-/// `SOUL_PLAYER_FOLDER=<dir>` to snapshot real covers under zoom.
+/// `SOUL_AUDIO_PLAYER_FOLDER=<dir>` to snapshot real covers under zoom.
 pub(crate) fn scene_albums_z150(s: &mut State) {
     s.route = Route::Albums;
     s.ui_zoom = 1.5;
@@ -884,7 +884,7 @@ pub(crate) fn warm_scan_for_scene(
 /// thumbnail grid pre-warmed so `--snap` captures real textures (not placeholders). A headless
 /// scene has no `app_handle`, so the decodes run on the pool and `warm_scan_for_scene` blocks on
 /// `settle` + `Image::wait` until each thumb is ready. Pair with
-/// `SOUL_PLAYER_FOLDER=<an album dir with side images>`.
+/// `SOUL_AUDIO_PLAYER_FOLDER=<an album dir with side images>`.
 pub(crate) fn scene_album_scans(s: &mut State) {
     s.route = Route::Album;
     // The RICHEST album by scan count (the one whose side-file listing has the most image

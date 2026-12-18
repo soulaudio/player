@@ -17984,14 +17984,14 @@ fn the_open_viewer_navigates_and_closes_from_the_keyboard_via_the_runtime() {
 
 /// DIAGNOSTIC (not an assertion): probe a named album's scan SIDES and scan MODEL against the
 /// real library, to tell whether "no scans in Now Playing" is a genuinely scan-less album or a
-/// resolution bug. Point it with `SOUL_PLAYER_FOLDER` (default `E:/audio-library`) and
+/// resolution bug. Point it with `SOUL_AUDIO_PLAYER_FOLDER` (default `E:/audio-library`) and
 /// `SOUL_PROBE_ALBUM` (default `"ants from up there"`):
 ///   cargo test --manifest-path app/Cargo.toml probe_album_scans -- --ignored --nocapture
 #[test]
 #[ignore]
 fn probe_album_scans() {
     let _g = config::use_test_config_dir();
-    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+    let src = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER")
         .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if !src.is_dir() {
         eprintln!("SKIP probe_album_scans: {} absent", src.display());
@@ -18072,14 +18072,14 @@ fn probe_album_scans() {
 /// DIAGNOSTIC: run a named album's scans through the media store exactly as the Now Playing
 /// cell does (wire + rebind + `scan_image` at the strip's cell size + settle + wait), and
 /// report whether each decodes. Tells apart "scan never decodes" (a decode/format/path bug)
-/// from a layout issue. `SOUL_PLAYER_FOLDER` default `E:/audio-library`, `SOUL_PROBE_ALBUM`
+/// from a layout issue. `SOUL_AUDIO_PLAYER_FOLDER` default `E:/audio-library`, `SOUL_PROBE_ALBUM`
 /// default `"ants from up there"`:
 ///   cargo test --manifest-path app/Cargo.toml probe_scan_decode -- --ignored --nocapture
 #[test]
 #[ignore]
 fn probe_scan_decode() {
     let _g = config::use_test_config_dir();
-    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+    let src = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER")
         .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if !src.is_dir() {
         eprintln!("SKIP probe_scan_decode: {} absent", src.display());
@@ -18151,13 +18151,13 @@ fn probe_scan_decode() {
 /// DIAGNOSTIC: enumerate EVERY album in the real library and report its scan model, so the
 /// Now Playing scans strip can be judged across the whole library at once (does every
 /// scan-bearing album resolve, and what is the max scan count, to size the strip cap).
-/// `SOUL_PLAYER_FOLDER` default `E:/audio-library`:
+/// `SOUL_AUDIO_PLAYER_FOLDER` default `E:/audio-library`:
 ///   cargo test --manifest-path app/Cargo.toml probe_all_scans -- --ignored --nocapture
 #[test]
 #[ignore]
 fn probe_all_scans() {
     let _g = config::use_test_config_dir();
-    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+    let src = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER")
         .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if !src.is_dir() {
         eprintln!("SKIP probe_all_scans: {} absent", src.display());
@@ -18272,7 +18272,7 @@ fn probe_all_scans() {
 /// scanned root (not when the album folder itself is the root), so this points at the
 /// library root and selects the album, rather than scanning the bare album folder.
 ///
-/// `#[ignore]` (needs `E:\audio-library`); point it elsewhere with `SOUL_PLAYER_FOLDER` (a
+/// `#[ignore]` (needs `E:\audio-library`); point it elsewhere with `SOUL_AUDIO_PLAYER_FOLDER` (a
 /// library root whose richest album carries the 71-scan Genshin Symphony layout):
 ///   cargo test --manifest-path app/Cargo.toml real_library_scans_v1 -- --ignored --nocapture
 #[test]
@@ -18282,12 +18282,12 @@ fn real_library_scans_v1() {
     use std::time::{Instant, SystemTime};
     let _g = config::use_test_config_dir();
 
-    let src = std::env::var_os("SOUL_PLAYER_FOLDER")
+    let src = std::env::var_os("SOUL_AUDIO_PLAYER_FOLDER")
         .map_or_else(|| PathBuf::from("E:/audio-library"), PathBuf::from);
     if !src.is_dir() {
         eprintln!(
             "SKIP real_library_scans_v1: {} is absent \
-                 (set SOUL_PLAYER_FOLDER to a library root to run it)",
+                 (set SOUL_AUDIO_PLAYER_FOLDER to a library root to run it)",
             src.display()
         );
         return;
@@ -24549,4 +24549,222 @@ fn nothing_drawn_under_the_macos_traffic_lights() {
             }
         }
     }
+}
+
+/// Regression for the Manage tab: an available firmware release surfaces the Update
+/// button, and a non-empty library surfaces the album checklist (Select-all, the
+/// Import button, and a row per album). We assert these controls RENDER; actually
+/// flashing (GitHub download + DFU) and importing (copy to the device) have real side
+/// effects and are covered by the host + hardware tests, not this render test.
+#[test]
+fn device_manage_tab_shows_firmware_and_import_controls() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    // Two tracks in one album (synth `album_key` 0), and an available release.
+    s.library = synth_tracks(2);
+    s.import_selection = std::iter::once(0u32).collect();
+    s.firmware_update =
+        crate::devices::FirmwareCheck::Done(crate::devices::FirmwareUpdate::Available {
+            version: "v0.3.1".to_string(),
+            notes: None,
+            asset_url: Some(
+                "https://example.invalid/soul-audio-listener-fw-v0.3.1.bin".to_string(),
+            ),
+        });
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    assert!(
+        rt.find("device-flash").is_some(),
+        "an available release surfaces the Update button"
+    );
+    assert!(
+        rt.find("device-import-all").is_some(),
+        "the Select-all toggle is shown"
+    );
+    assert!(
+        rt.find("device-import-lib").is_some(),
+        "the Import button is shown"
+    );
+    assert!(
+        rt.find("device-album-0").is_some(),
+        "the library's album appears as a checklist row"
+    );
+}
+
+/// The device-import checklist's search box filters the album list live: a matching
+/// query keeps the album row, a non-matching one hides it.
+#[test]
+fn device_import_search_filters_the_album_checklist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2); // one album: "Album 0" by "Artist 0" (album_key 0)
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-search").is_some(),
+        "the import search box renders"
+    );
+    assert!(
+        rt.find("device-album-0").is_some(),
+        "the album shows with no query"
+    );
+
+    rt.update(|st: &mut State, _tx: &mut Tx| st.import_search = rune::TextEdit::new("album 0"));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-album-0").is_some(),
+        "a matching query keeps the album"
+    );
+
+    rt.update(|st: &mut State, _tx: &mut Tx| st.import_search = rune::TextEdit::new("zzzznope"));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-album-0").is_none(),
+        "a non-matching query hides the album"
+    );
+}
+
+/// A running import renders a determinate progress bar (keyed) in place of the
+/// checklist, and once done shows the summary line (no bar).
+#[test]
+fn device_import_shows_a_progress_bar_while_copying() {
+    use crate::devices::{ImportProgress, ImportState, ImportSummary};
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2);
+    s.import = ImportState::Running(ImportProgress::Copying {
+        done_files: 1,
+        total_files: 2,
+        done_bytes: 500_000,
+        total_bytes: 1_000_000,
+    });
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-progress").is_some(),
+        "a copying import shows the determinate progress bar"
+    );
+    // While copying, the checklist is replaced by the live status.
+    assert!(
+        rt.find("device-album-0").is_none(),
+        "the checklist is hidden during the copy"
+    );
+
+    // When it finishes, the bar gives way to the summary line (no progress bar).
+    rt.update(|st: &mut State, _tx: &mut Tx| {
+        st.import = ImportState::Succeeded(ImportSummary {
+            files: 2,
+            skipped: 0,
+            covers: 1,
+            bytes: 1_000_000,
+        });
+    });
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-progress").is_none(),
+        "the progress bar is gone once the import succeeds"
+    );
+}
+
+/// The import checklist's Albums / Artists axis switch: selecting Artists lists artist
+/// rows instead of album rows, and pressing an artist row selects that artist's albums.
+#[test]
+fn device_import_artist_axis_lists_and_selects_by_artist() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2); // one artist ("Artist 0"), one album (album_key 0)
+    s.import_axis = crate::devices::ImportAxis::Artists;
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-axis-artists").is_some(),
+        "the Artists axis pill renders"
+    );
+    assert!(
+        rt.find("device-artist-0").is_some(),
+        "an artist row shows on the Artists axis"
+    );
+    assert!(
+        rt.find("device-album-0").is_none(),
+        "album rows are hidden on the Artists axis"
+    );
+
+    // Pressing the artist row selects all of that artist's albums.
+    click_key(&mut rt, "device-artist-0");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.import_selection.contains(&0),
+        "toggling the artist selects its album (album_key 0)"
+    );
+}
+
+/// A running firmware flash renders the phased flash progress UI (keyed), while it is
+/// downloading the image, in place of the Update button.
+#[test]
+fn device_flash_shows_the_phased_progress_ui() {
+    use crate::devices::{FlashProgress, FlashState};
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.flash = FlashState::Flashing(FlashProgress::Downloading {
+        done: 200_000,
+        total: 440_000,
+    });
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-flash-progress").is_some(),
+        "an in-flight flash shows the phased progress UI"
+    );
+    assert!(
+        rt.find("device-flash").is_none(),
+        "the Update button is replaced by the progress UI while flashing"
+    );
 }

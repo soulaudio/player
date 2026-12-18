@@ -5,6 +5,7 @@
 //! one remaining consumer is `crate::warm`'s off-thread browse-model builder.
 #![forbid(unsafe_code)]
 
+pub(crate) mod eink_export;
 mod gif_crop;
 pub(crate) mod legacy_migrate;
 pub(crate) mod pool;

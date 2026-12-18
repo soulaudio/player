@@ -158,8 +158,8 @@ jobs:
           dbus-run-session -- bash -c '
             xvfb-run -a -s "-screen 0 1280x800x24" \
               flatpak run --user --socket=x11 \
-                --env=SOUL_PLAYER_FOLDER="$HOME/Music" \
-                --env=SOUL_PLAYER_NO_UPDATE=1 \
+                --env=SOUL_AUDIO_PLAYER_FOLDER="$HOME/Music" \
+                --env=SOUL_AUDIO_PLAYER_NO_UPDATE=1 \
                 co.soulaudio.player >"$RUNNER_TEMP/run.log" 2>&1 &
             for i in $(seq 1 60); do
               n=$(dbus-send --session --dest=org.freedesktop.DBus --print-reply / \

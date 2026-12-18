@@ -3,7 +3,7 @@
 # lock screen, media keys, AirPods controls all read/drive the same MediaRemote state).
 #
 # Launches the release app on a folder of SILENT tagged tracks (with a folder cover),
-# autoplaying via the e2e-only SOUL_PLAYER_AUTOPLAY hook, then uses `media-control`
+# autoplaying via the e2e-only SOUL_AUDIO_PLAYER_AUTOPLAY hook, then uses `media-control`
 # (ungive/mediaremote-adapter, works on macOS 15.4+, where direct MediaRemote reads are
 # entitlement-gated) to assert what macOS sees and to send remote commands exactly as a
 # media key / AirPods tap would.
@@ -58,7 +58,7 @@ if [ "${EXCLUSIVE:-0}" = "1" ]; then
 fi
 
 ( cd "$root/app" && cargo build --release ${CARGO_EXTRA_ARGS:-} )
-HOME="$home" SOUL_PLAYER_FOLDER="$music" SOUL_PLAYER_AUTOPLAY=1 \
+HOME="$home" SOUL_AUDIO_PLAYER_FOLDER="$music" SOUL_AUDIO_PLAYER_AUTOPLAY=1 \
   RUST_LOG="${RUST_LOG:-info,soul_player_rune=debug}" \
   "$root/app/target/release/soul-audio-player" >"$work/app.log" 2>&1 &
 app_pid=$!

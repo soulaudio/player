@@ -71,7 +71,7 @@ fn a_cue_virtual_tracks_view_id_resolves_a_path_with_the_sibling_cover() {
     write(&album.join("front.png"), PNG_1X1);
 
     // Load the album folder through the SAME synchronous watched-folder path the
-    // dev harness (`SOUL_PLAYER_FOLDER` / `autoload_from_env`) uses.
+    // dev harness (`SOUL_AUDIO_PLAYER_FOLDER` / `autoload_from_env`) uses.
     let handle = PlayerHandle::offline();
     handle.add_folder(&album).expect("add_folder");
 

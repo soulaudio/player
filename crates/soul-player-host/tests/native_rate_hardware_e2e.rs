@@ -57,7 +57,7 @@ fn silent_wav(rate: u32, frames: u32) -> Vec<u8> {
 #[test]
 #[ignore = "touches the real default output device; run manually with --ignored"]
 fn native_rate_switch_engages_on_real_hardware() {
-    let h = PlayerHandle::new(); // Device mode (SOUL_PLAYER_OFFLINE unset)
+    let h = PlayerHandle::new(); // Device mode (SOUL_AUDIO_PLAYER_OFFLINE unset)
     if h.default_output_device().is_none() {
         eprintln!("no default output device on this host, skipping hardware e2e");
         return;

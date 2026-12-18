@@ -269,7 +269,7 @@ pub fn track_list(s: &State, p: &Palette, cx: &Cx<State>, scale: f32) -> El {
         album_hidden: None,
     };
     if s.library.is_empty() {
-        // Cold launch with no SOUL_PLAYER_FOLDER: a usable entry point rather
+        // Cold launch with no SOUL_AUDIO_PLAYER_FOLDER: a usable entry point rather
         // than a blank list.
         return col()
             .key("empty")

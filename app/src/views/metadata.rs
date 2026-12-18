@@ -558,15 +558,23 @@ fn bulk_bar(s: &State, p: &Palette) -> Option<El> {
         return None;
     }
     let n = s.metadata_mgr.selected.len();
+    // "Set" writes the typed value to the selected tracks, so it is useless with an
+    // empty value: disable it then, explaining why on hover.
+    let has_value = !s.metadata_bulk_buf.text.trim().is_empty();
     let set_btn = |field: UiField| {
-        dialog::button(
+        let b = dialog::button(
             &format!("meta-bulk-set-{}", field_slug(field)),
             field_label(field),
             false,
-            true,
+            has_value,
             p,
             move |s: &mut State| apply_bulk_field(s, field),
-        )
+        );
+        if has_value {
+            b
+        } else {
+            b.help(t!("metadata.disabled.bulkValue").to_string())
+        }
     };
     Some(
         row()
@@ -769,6 +777,7 @@ fn alltracks_toolbar(s: &State, p: &Palette) -> El {
             t!("metadata.undo").to_string(),
             false,
             can_undo,
+            &t!("metadata.disabled.undo"),
             p,
             |s: &mut State| s.metadata_mgr.undo(),
         ))
@@ -778,6 +787,7 @@ fn alltracks_toolbar(s: &State, p: &Palette) -> El {
             t!("metadata.redo").to_string(),
             false,
             can_redo,
+            &t!("metadata.disabled.redo"),
             p,
             |s: &mut State| s.metadata_mgr.redo(),
         ))
@@ -787,6 +797,7 @@ fn alltracks_toolbar(s: &State, p: &Palette) -> El {
             t!("metadata.revert").to_string(),
             false,
             has_manual,
+            &t!("metadata.disabled.revert"),
             p,
             |s: &mut State| s.metadata_mgr.revert(),
         ))
@@ -796,6 +807,12 @@ fn alltracks_toolbar(s: &State, p: &Palette) -> El {
 /// actions. The bulk actions scope to the *currently filtered* candidates, so
 /// "Select all" never silently touches a row hidden by the search or filter.
 fn review_toolbar(s: &State, p: &Palette) -> El {
+    // The bulk actions scope to the currently filtered candidates; disable them when
+    // the filter/search leaves nothing to act on (clicking would be a no-op).
+    let has_visible = !s
+        .metadata_mgr
+        .visible_indices(&s.metadata_search.text)
+        .is_empty();
     row()
         .key("metadata-toolbar")
         .center_y()
@@ -828,7 +845,8 @@ fn review_toolbar(s: &State, p: &Palette) -> El {
             Some(&icons::CHECK),
             t!("metadata.bulk.selectAll").to_string(),
             false,
-            true,
+            has_visible,
+            &t!("metadata.disabled.noReview"),
             p,
             |s: &mut State| {
                 let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
@@ -840,7 +858,8 @@ fn review_toolbar(s: &State, p: &Palette) -> El {
             Some(&icons::STAR),
             t!("metadata.bulk.acceptHigh").to_string(),
             false,
-            true,
+            has_visible,
+            &t!("metadata.disabled.noReview"),
             p,
             |s: &mut State| {
                 let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
@@ -852,7 +871,8 @@ fn review_toolbar(s: &State, p: &Palette) -> El {
             Some(&icons::X),
             t!("metadata.bulk.clear").to_string(),
             false,
-            true,
+            has_visible,
+            &t!("metadata.disabled.noReview"),
             p,
             |s: &mut State| {
                 let v = s.metadata_mgr.visible_indices(&s.metadata_search.text);
@@ -865,12 +885,14 @@ fn review_toolbar(s: &State, p: &Palette) -> El {
 /// label) over the shared dialog-button styling (primary = filled accent, else a
 /// muted ghost; a disabled button is dimmed and inert). Used for the bulk actions
 /// and Apply, where a glyph aids recognition of a frequently-used control.
+#[allow(clippy::too_many_arguments)] // a small builder-style button; grouping the args into a struct would read worse
 fn action_btn(
     key: &str,
     glyph: Option<&'static Icon>,
     label: String,
     primary: bool,
     enabled: bool,
+    disabled_hint: &str,
     p: &Palette,
     on: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -895,7 +917,14 @@ fn action_btn(
         .fill(fill)
         .child(inner);
     if !enabled {
-        return base.opacity(fx::DISABLED);
+        // Dimmed + inert, with a hover tooltip explaining WHY it is unavailable so the
+        // control never reads as broken (a no-op click).
+        let b = base.opacity(fx::DISABLED);
+        return if disabled_hint.is_empty() {
+            b
+        } else {
+            b.help(disabled_hint.to_string())
+        };
     }
     base.cursor(Cursor::Pointer)
         .hover(if primary {
@@ -2043,6 +2072,7 @@ fn footer(s: &State, p: &Palette) -> El {
             t!("metadata.removeOverlay.action").to_string(),
             false,
             true,
+            "",
             p,
             crate::request_remove_metadata_overlay,
         ));
@@ -2059,6 +2089,7 @@ fn footer(s: &State, p: &Palette) -> El {
             t!("metadata.cancel").to_string(),
             false,
             true,
+            "",
             p,
             |s: &mut State| {
                 s.metadata_cancel
@@ -2072,6 +2103,7 @@ fn footer(s: &State, p: &Palette) -> El {
         apply_label,
         true,
         apply_enabled,
+        &t!("metadata.disabled.apply"),
         p,
         crate::request_metadata_apply,
     ));
@@ -2812,6 +2844,30 @@ mod tests {
         );
         click(&mut rt, "meta-genre-1-opt-Rock");
         assert_eq!(rt.state.metadata_mgr.manual_value(1, UiField::Genre), None);
+    }
+
+    /// The bulk "Set" button is DISABLED (inert) while the value input is empty, so a
+    /// click with nothing typed cannot produce a no-op edit.
+    #[test]
+    fn bulk_set_is_inert_without_a_value() {
+        use crate::metadata_manager::{MetadataMode, UiField};
+        let _locale = crate::config::use_test_locale("en");
+        let shift = 2 * field_bits::TITLE.trailing_zeros();
+        let mut s = open_with(vec![
+            inferred_track(1, "One", "Album X", field_bits::TITLE, 3 << shift),
+            inferred_track(2, "Two", "Album X", field_bits::TITLE, 3 << shift),
+        ]);
+        s.metadata_mgr.set_mode(MetadataMode::AllTracks);
+        s.metadata_mgr.toggle_selected(1); // show the bulk bar; the value is empty
+        let mut rt = Runtime::new(s, test_view, (1200.0, 800.0), env());
+        rt.frame(0.0);
+        // The Set button renders but is inert: clicking it produces no edit.
+        click(&mut rt, "meta-bulk-set-album");
+        assert_eq!(
+            rt.state.metadata_mgr.manual_value(1, UiField::Album),
+            None,
+            "clicking Set with an empty value does nothing (the button is disabled)"
+        );
     }
 
     /// e2e: a query matching no known genre filters the list and offers a Create

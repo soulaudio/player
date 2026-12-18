@@ -95,6 +95,18 @@
   </screenshots>
 
   <releases>
+    <release version="0.1.3" date="2026-12-18">
+      <description>
+        <p>New</p>
+        <ul>
+          <li>Fix Tags: infer missing tags from folder and file names, review the guesses, and edit any field by hand</li>
+          <li>Edits save to a reversible library overlay, or embed straight into your files (with a .bak)</li>
+          <li>Clear a tag to empty, or remove the whole overlay to revert everything</li>
+          <li>Splitting a combined artist or genre reindexes into a page per artist or genre</li>
+          <li>Apply a field to every track in an album in one step</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-14">
       <description>
         <p>New</p>

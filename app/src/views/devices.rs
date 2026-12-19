@@ -777,6 +777,9 @@ fn import_done_line(sum: &ImportSummary, p: &Palette) -> El {
     if sum.removed > 0 {
         msg.push_str(&format!(", {} removed", sum.removed));
     }
+    if sum.indexed {
+        msg.push_str(", indexed");
+    }
     text(msg).font(type_::CAPTION).color(p.online).wrap()
 }
 

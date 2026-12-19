@@ -100,6 +100,30 @@ pub(crate) enum DiffState {
     Failed(String),
 }
 
+/// The SD-format (#37) state for the dialog. Lives on `State.format`. Destructive +
+/// privileged: the actual format runs in a UAC-elevated self-relaunch.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum FormatState {
+    /// No format in progress (and the confirm is not armed).
+    #[default]
+    Idle,
+    /// The user clicked Format; the typed drive-letter confirmation is showing.
+    Arming,
+    /// The elevated format is running (UAC + the raw-volume write).
+    Running,
+    /// The card was reformatted FAT32 (it is now empty; re-import to refill).
+    Succeeded,
+    /// The format failed or was declined at the UAC prompt, with a reason.
+    Failed(String),
+}
+
+impl FormatState {
+    /// Whether an elevated format is in flight (drives the frame-clock pulse).
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self, FormatState::Running)
+    }
+}
+
 /// Which tab of the device dialog is showing: read-only diagnostics, or the
 /// management actions (firmware update, and later library / DSP import).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -705,6 +729,87 @@ pub(crate) fn toggle_import_dsp(s: &mut State) {
     s.import_dsp = !s.import_dsp;
 }
 
+/// The elevated self-relaunch entry (#37). When argv carries `--format-volume <letter>
+/// <label> <expected_bytes>`, FAT32-format that device volume and return the process exit
+/// code (`0` ok, `1` failed); `None` on a normal launch. Runs in the admin-elevated
+/// instance that [`format_device`] spawns, doing only the format with no GUI/State setup.
+pub(crate) fn format_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let pos = args.iter().position(|a| a == "--format-volume")?;
+    let letter = args.get(pos + 1).and_then(|s| s.chars().next())?;
+    let label = args.get(pos + 2).map_or("SOULSD", String::as_str);
+    let expected = args
+        .get(pos + 3)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    match soul_player_host::device_format::format_removable_volume(letter, label, expected) {
+        Ok(()) => {
+            println!("formatted {letter}: as FAT32");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("format failed: {e}");
+            Some(1)
+        }
+    }
+}
+
+/// Format the connected device's SD as FAT32 (#37), off-thread, via a UAC-elevated
+/// self-relaunch (`--format-volume`), folding the result into `State.format`. Resolves the
+/// device's own drive from its reported capacity (never a random removable drive), then
+/// re-launches this exe elevated for the privileged raw-volume write. A no-op when nothing
+/// is connected or a format is already running.
+pub(crate) fn format_device(s: &mut State) {
+    if matches!(s.format, FormatState::Running) {
+        return;
+    }
+    let total = match s.devices.connected() {
+        Some(dev) => dev.report.storage.map_or(0, |st| st.total_bytes),
+        None => return,
+    };
+    let Some(dest) = soul_player_host::hardware::find_device_drive(total) else {
+        s.format = FormatState::Failed("couldn't find the device's drive".to_owned());
+        return;
+    };
+    let Some(letter) = drive_letter(&dest) else {
+        s.format = FormatState::Failed("the device drive has no drive letter".to_owned());
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        s.format = FormatState::Failed("couldn't locate the player executable".to_owned());
+        return;
+    };
+    let Some(ah) = s.app_handle.clone() else {
+        return;
+    };
+    s.format = FormatState::Running;
+    std::thread::spawn(move || {
+        // Elevate a fresh instance to run `--format-volume`; it does only the format and
+        // exits. The UAC prompt + the format both block this worker thread.
+        let status = runas::Command::new(&exe)
+            .arg("--format-volume")
+            .arg(letter.to_string())
+            .arg("SOULSD")
+            .arg(total.to_string())
+            .status();
+        ah.update(move |s: &mut State, _tx: &mut Tx| {
+            s.format = match status {
+                Ok(st) if st.success() => FormatState::Succeeded,
+                Ok(st) => FormatState::Failed(format!("the format helper exited with {st}")),
+                Err(e) => FormatState::Failed(format!("couldn't launch the elevated format: {e}")),
+            };
+        });
+    });
+}
+
+/// The drive letter of a Windows mount path like `F:\`, if any.
+fn drive_letter(mount: &std::path::Path) -> Option<char> {
+    mount
+        .to_str()
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+}
+
 /// Add or remove a set of albums (by key) from the import selection. Used by the
 /// checklist's "select all / clear" over whatever albums are currently visible (so it
 /// respects an active search filter).
@@ -734,6 +839,8 @@ pub(crate) fn close_device_dialog(s: &mut State) {
     s.import_playlists = false;
     s.import_mirror = false;
     s.import_dsp = false;
+    s.format = FormatState::Idle;
+    s.format_confirm = rune::TextEdit::new("");
     check_update(s);
 }
 

@@ -25521,6 +25521,49 @@ fn device_import_dsp_toggle_flips_the_flag() {
     );
 }
 
+/// The "Format SD card" button arms a typed confirmation (it does not format on a single
+/// click); the destructive erase+format button only appears once armed.
+#[test]
+fn device_format_button_arms_a_typed_confirmation() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-format").is_some(),
+        "the Format SD card button renders"
+    );
+    assert!(
+        rt.find("device-format-confirm").is_none(),
+        "no confirmation field until armed"
+    );
+
+    click_key(&mut rt, "device-format");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        matches!(rt.state.format, crate::devices::FormatState::Arming),
+        "clicking Format arms the confirmation rather than formatting"
+    );
+    assert!(
+        rt.find("device-format-confirm").is_some(),
+        "the typed confirmation field shows once armed"
+    );
+    assert!(
+        rt.find("device-format-go").is_some(),
+        "the erase + format button shows once armed"
+    );
+}
+
 /// A running firmware flash renders the phased flash progress UI (keyed), while it is
 /// downloading the image, in place of the Update button.
 #[test]

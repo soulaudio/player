@@ -1,7 +1,12 @@
 //! Desktop assembly over `soul-player-backend`: picks the audio sink, owns the
 //! live `Library`, fans backend events out to subscribers, and exposes the one
 //! `PlayerHandle` the Rune UI head binds to.
-#![forbid(unsafe_code)]
+//!
+//! Unsafe policy: `deny(unsafe_code)` crate-wide (not `forbid`) so exactly ONE module,
+//! `device_format::raw_volume`, may `#[allow(unsafe_code)]` for the Win32 raw-volume
+//! calls that FAT32-formatting the device SD requires (#37, approved). The isolation is
+//! asserted by `tests/architecture.rs`; every other module stays unsafe-free.
+#![deny(unsafe_code)]
 // Every public item on this host surface (the PlayerHandle API, the remote/device
 // DTOs, the analyzer frames) must be documented, enforced as a build gate so a new
 // undocumented `pub` item fails CI rather than relying on docs-as-culture.
@@ -22,6 +27,9 @@ pub mod analyzer;
 // reusing the shared scan+bake pipeline (#51). The firmware reads this instead of
 // walking the FAT.
 pub mod device_catalog;
+// Format the device SD as FAT32 (#37): a safe fatfs-based core + target-safety checks.
+// The privileged raw-volume write (isolated unsafe) is added alongside.
+pub mod device_format;
 pub mod device_transport;
 // e-ink cover transform (#105): downscale + greyscale-quantize decoded album art
 // for the device's e-ink panel. Pure pixel math, host-tested; the import pipeline

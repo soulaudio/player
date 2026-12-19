@@ -703,6 +703,7 @@ pub(crate) fn spectrum_poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         || s.artwork_crop_busy
         || s.flash.is_running()
         || s.import.is_running()
+        || s.format.is_running()
         || views::settings::any_remote_row_is_loading(s);
     if scanning {
         s.scan_anim = (now as f32) % 1000.0;

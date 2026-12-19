@@ -1867,6 +1867,11 @@ struct State {
     /// Whether a device import also writes the player's EQ/DSP profiles to the device
     /// (as the shared `soul-audio-dsp` portable JSON the firmware reads).
     import_dsp: bool,
+    /// The SD-format (#37) state: idle, arming the typed confirmation, the elevated
+    /// format running, or its result.
+    format: devices::FormatState,
+    /// The drive-letter the user types to confirm a destructive SD format.
+    format_confirm: rune::TextEdit,
     /// Which device-dialog tab is showing (Info / Manage).
     devices_tab: devices::DeviceTab,
     /// Settings → Appearance (dev builds): hide the dev-only Device button from the
@@ -2374,6 +2379,8 @@ impl State {
             import_playlists: false,
             import_mirror: false,
             import_dsp: false,
+            format: devices::FormatState::default(),
+            format_confirm: rune::TextEdit::new(""),
             devices_tab: devices::DeviceTab::default(),
             hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.
@@ -8099,6 +8106,13 @@ fn main() -> anyhow::Result<()> {
     // before logging starts, so it doesn't recreate what it removes.
     if std::env::args().skip(1).any(|a| a == "--uninstall") {
         std::process::exit(uninstall::cli());
+    }
+    // Elevated helper (#37): the device manager self-elevates a fresh instance with
+    // `--format-volume <letter> <label> <bytes>` to FAT32-format the device SD (a raw
+    // volume write needs admin). That instance does only the format and exits here,
+    // before any window opens.
+    if let Some(code) = devices::format_cli() {
+        std::process::exit(code);
     }
     // `--version` answers and exits before anything opens a window. It used to
     // fall through to the event loop and panic with "neither WAYLAND_DISPLAY

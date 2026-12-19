@@ -195,9 +195,10 @@ fn firmware_manage(
         .child(firmware_action(fw, flash, anim, p))
 }
 
-/// Library / DSP import (Phase 4): copy a music library onto the device's drive,
-/// rendering album art for its e-ink panel as it goes. DSP-profile import is a later
-/// phase (its button stays disabled).
+/// Library / DSP import (Phase 4): copy selected albums onto the device, bake the
+/// firmware-read catalog + cover art, and optionally write playlists and the player's
+/// EQ/DSP profiles. A search box, capacity meter, sync preview, and mirror toggle round
+/// out the controls.
 fn import_manage(s: &State, p: &Palette) -> El {
     let mut body = col()
         .gap(space::SM)
@@ -318,14 +319,52 @@ fn import_manage(s: &State, p: &Palette) -> El {
     body.child(list)
         .child(playlists_toggle(s.import_playlists, p))
         .child(mirror_toggle(s.import_mirror, p))
-        .child(dialog::button(
-            "device-import-dsp",
-            "Import DSP profiles…".to_string(),
-            false,
-            false,
-            p,
-            |_s: &mut State| {},
-        ))
+        .child(dsp_toggle(s.import_dsp, p))
+}
+
+/// The "copy EQ/DSP profiles" checkbox: when on, a device import also writes the
+/// player's audio profiles to the device as the shared `soul-audio-dsp` portable JSON
+/// the firmware reads, so the device reproduces the same sound. Off by default.
+fn dsp_toggle(on: bool, p: &Palette) -> El {
+    let checkbox = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .border(1.0, if on { p.primary } else { p.border })
+        .fill(if on { p.primary } else { p.card });
+    row()
+        .key("device-import-dsp")
+        .role("checkbox")
+        .label("Also copy EQ profiles".to_string())
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(0.06))
+        .on_press(|s: &mut State| crate::devices::toggle_import_dsp(s))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("Also copy EQ/DSP profiles".to_string())
+                        .font(type_::ITEM)
+                        .color(p.fg),
+                )
+                .child(
+                    text(
+                        "Writes your audio profiles to the device so it sounds the same."
+                            .to_string(),
+                    )
+                    .font(type_::CAPTION)
+                    .color(p.text_secondary)
+                    .wrap(),
+                ),
+        )
 }
 
 /// The "mirror" checkbox: when on, an import also removes files it previously placed on
@@ -779,6 +818,9 @@ fn import_done_line(sum: &ImportSummary, p: &Palette) -> El {
     }
     if sum.indexed {
         msg.push_str(", indexed");
+    }
+    if sum.dsp {
+        msg.push_str(", EQ profiles");
     }
     text(msg).font(type_::CAPTION).color(p.online).wrap()
 }

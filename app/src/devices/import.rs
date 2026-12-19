@@ -38,6 +38,8 @@ pub(crate) struct ImportSummary {
     /// Whether the firmware-read catalog (`.soulidx` + `art.blob`) was baked onto the
     /// device after the copy.
     pub(crate) indexed: bool,
+    /// Whether the player's EQ/DSP profiles were written to the device (opt-in).
+    pub(crate) dsp: bool,
     /// Total bytes the selection occupies on the device (copied plus skipped).
     pub(crate) bytes: u64,
 }

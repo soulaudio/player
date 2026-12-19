@@ -47,6 +47,10 @@ soul-audio-catalog = { git = "https://github.com/soulaudio/core", branch = "main
 # backend uses; pulls `soul-audio-index [build]` + `artbake` transitively (already in
 # the backend's vetted graph).
 soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main" }
+# The index baker (`write_index_to` / `bake_art`), so the device-catalog bake can stamp
+# loudness onto a scanned `CatalogInput` before writing (#51). `build` is already in the
+# backend's vetted graph (pulled transitively by soul-audio-import).
+soul-audio-index = { git = "https://github.com/soulaudio/core", branch = "main", features = ["build"] }
 soul-audio-core = { git = "https://github.com/soulaudio/core", branch = "main" }
 # Shared no_std streaming loudness analyzer: the DspSink runs its LiveLoudnessMeter on the
 # pre-chain signal for the UI's real-time loudness/peak meter.

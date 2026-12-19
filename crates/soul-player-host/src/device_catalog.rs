@@ -6,16 +6,48 @@
 //! (`soul_audio_import::export`) pointed at the device drive AFTER the import copy, so
 //! the baked catalog reflects exactly the files present on the device.
 
+use std::collections::HashMap;
 use std::path::Path;
 
+use crate::TrackLoudness;
+
 /// Scan the music tree at `root` (the device drive) and write the firmware-read catalog
-/// under `root/.soulidx/` (`index.sidx` + `art.blob`). The index is baked from the
-/// files actually on the device, so it matches the device's own `Artist/Album/file`
-/// layout and the covers present there. Blocking: run on a worker thread after the copy
-/// completes. Best-effort at the call site (a failure leaves the copied files intact;
-/// the device just has no fast index yet, and the firmware falls back to the FAT walk).
-pub fn bake_device_catalog(root: &Path) -> std::io::Result<()> {
-    soul_audio_import::export(root, root)
+/// under `root/.soulidx/` (`index.sidx` + `art.blob`). The index is baked from the files
+/// actually on the device, so it matches the device's own `Artist/Album/file` layout and
+/// the covers present there. Each track whose audio key is in `loudness` is stamped with
+/// that measurement, so the device catalog carries loudness (for volume normalization)
+/// without re-decoding anything over the slow USB link. Returns how many tracks were
+/// stamped. Blocking: run on a worker thread after the copy completes; best-effort at the
+/// call site (a failure leaves the copied files intact, the firmware just falls back to
+/// the FAT walk).
+pub fn bake_device_catalog(
+    root: &Path,
+    loudness: &HashMap<u64, TrackLoudness>,
+) -> std::io::Result<usize> {
+    use soul_audio_index::build::{ART_H, ART_W, bake_art, write_index_to};
+
+    let mut input = soul_audio_import::scan(root)?;
+    // Stamp the loudness the player already measured onto each scanned track, matched by
+    // audio key (content-derived, so a copied file matches its source).
+    let mut stamped = 0usize;
+    for track in &mut input.tracks {
+        if let Some(l) = loudness.get(&track.audio_key) {
+            track.loudness = Some((*l).into());
+            stamped += 1;
+        }
+    }
+
+    let (art_blob, album_art_id) = bake_art(&input, ART_W, ART_H);
+    let dir = root.join(soul_audio_import::INDEX_DIR);
+    std::fs::create_dir_all(&dir)?;
+    write_index_to(
+        &input,
+        &album_art_id,
+        &dir.join(soul_audio_import::INDEX_FILE),
+    )
+    .map_err(|e| std::io::Error::other(format!("bake .soulidx: {e:?}")))?;
+    std::fs::write(dir.join(soul_audio_import::ART_FILE), &art_blob)?;
+    Ok(stamped)
 }
 
 #[cfg(test)]
@@ -30,7 +62,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("soul-devcat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        bake_device_catalog(&dir).expect("bake the device catalog");
+        let stamped = bake_device_catalog(&dir, &HashMap::new()).expect("bake the device catalog");
+        assert_eq!(stamped, 0, "an empty tree stamps no loudness");
 
         let idx =
             std::fs::read(dir.join(".soulidx").join("index.sidx")).expect("index.sidx is written");

@@ -2757,6 +2757,14 @@ impl PlayerHandle {
         }
     }
 
+    /// A snapshot of the per-track loudness the player has measured this session, keyed
+    /// by audio key. The device-catalog bake (#51) stamps these onto the imported tracks
+    /// (matched by audio key) so the device's `.soulidx` carries loudness for
+    /// normalization, without re-decoding anything over the slow USB link.
+    pub fn loudness_snapshot(&self) -> Arc<HashMap<u64, TrackLoudness>> {
+        Arc::clone(&self.inner.loudness_map.lock().expect("loudness map mutex"))
+    }
+
     /// `(absolute path, audio key)` for every live local track in the current library
     /// that carries a content key, the input the app's one-time
     /// `loudness_cache.txt` → `loudness.v2.tsv` migration joins path-keyed legacy

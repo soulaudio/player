@@ -371,7 +371,12 @@ pub(crate) fn compute_import_diff(s: &mut State) {
     s.import_diff = DiffState::Checking;
     std::thread::spawn(move || {
         let items = import::plan_tracks(&tracks, &dest);
-        let diff = import::diff_items(&items);
+        let mut diff = import::diff_items(&items);
+        // Mirror preview: manifest-recorded files no longer in the selection, which a
+        // mirror sync would remove (conservative; excludes playlists).
+        let manifest = import::read_manifest(&dest);
+        let keep = import::managed_paths(&items, &dest, &[]);
+        (diff.extra_files, diff.extra_bytes) = import::preview_extras(&dest, &manifest, &keep);
         ah.update(move |s: &mut State, _tx: &mut Tx| {
             // Ignore a result whose selection changed out from under it (reset to Idle).
             if matches!(s.import_diff, DiffState::Checking) {
@@ -406,6 +411,9 @@ pub(crate) fn import_library(s: &mut State) {
     } else {
         Vec::new()
     };
+    // Mirror: after copying, prune device files (that THIS importer recorded in its
+    // manifest) which are no longer in the selection. Never touches the user's own files.
+    let mirror = s.import_mirror;
     let Some(ah) = s.app_handle.clone() else {
         return;
     };
@@ -430,9 +438,20 @@ pub(crate) fn import_library(s: &mut State) {
         drop(tx);
         let _ = reader.join();
         // After the files land, write any gathered playlists (filtered to what is now
-        // on the device) and fold the count into the summary.
+        // on the device), update the import manifest, and (if mirror) prune the device
+        // files we previously placed that are no longer selected.
         let result = result.map(|mut summary| {
             summary.playlists = import::write_playlists(&dest, &playlists);
+            let managed = import::managed_paths(&items, &dest, &playlists);
+            let old = import::read_manifest(&dest);
+            let new_manifest = if mirror {
+                let (removed, _bytes) = import::prune_extras(&dest, &old, &managed);
+                summary.removed = removed;
+                managed
+            } else {
+                old.union(&managed).cloned().collect()
+            };
+            let _ = import::write_manifest(&dest, &new_manifest);
             summary
         });
         ah.update(move |s: &mut State, _tx: &mut Tx| {
@@ -652,6 +671,13 @@ pub(crate) fn toggle_import_playlists(s: &mut State) {
     s.import_playlists = !s.import_playlists;
 }
 
+/// Toggle mirror mode: whether a device import removes previously-imported files no
+/// longer in the selection (scoped to the import manifest). Invalidates the sync
+/// preview, since it changes what the next import would do.
+pub(crate) fn toggle_import_mirror(s: &mut State) {
+    s.import_mirror = !s.import_mirror;
+}
+
 /// Add or remove a set of albums (by key) from the import selection. Used by the
 /// checklist's "select all / clear" over whatever albums are currently visible (so it
 /// respects an active search filter).
@@ -679,6 +705,7 @@ pub(crate) fn close_device_dialog(s: &mut State) {
     s.import_axis = ImportAxis::default();
     s.import_diff = DiffState::Idle;
     s.import_playlists = false;
+    s.import_mirror = false;
     check_update(s);
 }
 

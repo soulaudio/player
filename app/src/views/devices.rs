@@ -317,6 +317,7 @@ fn import_manage(s: &State, p: &Palette) -> El {
 
     body.child(list)
         .child(playlists_toggle(s.import_playlists, p))
+        .child(mirror_toggle(s.import_mirror, p))
         .child(dialog::button(
             "device-import-dsp",
             "Import DSP profiles…".to_string(),
@@ -325,6 +326,54 @@ fn import_manage(s: &State, p: &Palette) -> El {
             p,
             |_s: &mut State| {},
         ))
+}
+
+/// The "mirror" checkbox: when on, an import also removes files it previously placed on
+/// the device (per the import manifest) that are no longer selected, so the device
+/// matches the selection. Destructive but scoped to the importer's own files; the label
+/// is a danger caption, and the sync preview shows how many it would remove.
+fn mirror_toggle(on: bool, p: &Palette) -> El {
+    let checkbox = el()
+        .w(16.0)
+        .h(16.0)
+        .radius(radius::XS)
+        .border(1.0, if on { p.danger } else { p.border })
+        .fill(if on { p.danger } else { p.card });
+    row()
+        .key("device-import-mirror")
+        .role("checkbox")
+        .label("Mirror: remove deselected".to_string())
+        .focusable(true)
+        .center_y()
+        .gap(space::SM)
+        .px(space::SM)
+        .py(space::XS)
+        .radius(radius::SM)
+        .cursor(Cursor::Pointer)
+        .hover(p.fg.alpha(0.06))
+        .on_press(|s: &mut State| crate::devices::toggle_import_mirror(s))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("Mirror (remove deselected)".to_string())
+                        .font(type_::ITEM)
+                        .color(p.fg),
+                )
+                .child(
+                    text(
+                        "Deletes files this importer put on the device that you have \
+                         since deselected. Never touches your own files. Run Check device \
+                         to preview."
+                            .to_string(),
+                    )
+                    .font(type_::CAPTION)
+                    .color(if on { p.danger } else { p.text_secondary })
+                    .wrap(),
+                ),
+        )
 }
 
 /// The "also copy playlists" checkbox: when on, a device import additionally writes the
@@ -408,7 +457,7 @@ fn sync_preview(diff: &DiffState, p: &Palette) -> El {
 /// The computed sync line: "N new (~bytes), M already on device", so the user sees how
 /// much the import will actually transfer versus skip.
 fn sync_result_line(d: &ImportDiff, p: &Palette) -> El {
-    let msg = if d.new_files == 0 {
+    let mut msg = if d.new_files == 0 {
         format!(
             "All {} files already on the device; nothing to copy",
             d.present_files
@@ -421,6 +470,13 @@ fn sync_result_line(d: &ImportDiff, p: &Palette) -> El {
             d.present_files
         )
     };
+    if d.extra_files > 0 {
+        msg.push_str(&format!(
+            "; mirror would remove {} (~{})",
+            d.extra_files,
+            format_bytes(d.extra_bytes)
+        ));
+    }
     let color = if d.new_files == 0 {
         p.online
     } else {
@@ -717,6 +773,9 @@ fn import_done_line(sum: &ImportSummary, p: &Palette) -> El {
     }
     if sum.playlists > 0 {
         msg.push_str(&format!(", {} playlists", sum.playlists));
+    }
+    if sum.removed > 0 {
+        msg.push_str(&format!(", {} removed", sum.removed));
     }
     text(msg).font(type_::CAPTION).color(p.online).wrap()
 }

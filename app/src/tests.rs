@@ -25337,6 +25337,7 @@ fn device_import_shows_a_progress_bar_while_copying() {
             skipped: 0,
             covers: 1,
             playlists: 0,
+            removed: 0,
             bytes: 1_000_000,
         });
     });
@@ -25406,6 +25407,8 @@ fn device_import_sync_preview_shows_new_vs_present() {
         new_bytes: 1_200_000,
         present_files: 2,
         present_bytes: 500_000,
+        extra_files: 0,
+        extra_bytes: 0,
     });
     let env = Env {
         system_dark: true,
@@ -25452,6 +25455,37 @@ fn device_import_copy_playlists_toggle_flips_the_flag() {
     assert!(
         rt.state.import_playlists,
         "pressing the toggle enables playlist copy"
+    );
+}
+
+/// The mirror toggle renders and flips `import_mirror` (the destructive, manifest-scoped
+/// "remove deselected" sync mode) when pressed.
+#[test]
+fn device_import_mirror_toggle_flips_the_flag() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-mirror").is_some(),
+        "the mirror toggle renders"
+    );
+    assert!(!rt.state.import_mirror, "off by default");
+    click_key(&mut rt, "device-import-mirror");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.import_mirror,
+        "pressing the toggle enables mirror mode"
     );
 }
 

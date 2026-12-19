@@ -10,6 +10,7 @@
 //! names no image decoder and stays testable with plain byte fixtures.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,8 @@ pub(crate) struct ImportSummary {
     pub(crate) covers: usize,
     /// Playlists written to the device as `.m3u8` (0 unless the toggle was on).
     pub(crate) playlists: usize,
+    /// Files removed from the device by a mirror sync (0 unless mirror was on).
+    pub(crate) removed: usize,
     /// Total bytes the selection occupies on the device (copied plus skipped).
     pub(crate) bytes: u64,
 }
@@ -49,6 +52,11 @@ pub(crate) struct ImportDiff {
     pub(crate) present_files: usize,
     /// Bytes already on the device (would be skipped).
     pub(crate) present_bytes: u64,
+    /// Manifest-recorded files no longer in the selection: a mirror sync would remove
+    /// them. Conservative (excludes `.m3u8`); 0 when no prior manifest exists.
+    pub(crate) extra_files: usize,
+    /// Bytes those removable files occupy.
+    pub(crate) extra_bytes: u64,
 }
 
 /// Classify a planned copy list against the device without copying: each item is
@@ -467,6 +475,133 @@ pub(crate) fn write_playlists(drive: &Path, playlists: &[(String, Vec<M3uEntry>)
     written
 }
 
+/// Name of the import's bookkeeping file at the device root: a newline-delimited list
+/// of the device-relative paths THIS importer has written. It lets a sync mirror prune
+/// safely, removing only files we placed and never the user's own, without needing a
+/// device-side index. A dotfile the firmware ignores as an unknown file.
+const MANIFEST_NAME: &str = ".soul-import.manifest";
+
+/// The device-relative path (forward slashes) of an absolute destination under `drive`,
+/// the form the manifest and playlists use. `None` if `dest` is not under `drive`.
+fn rel_of(dest: &Path, drive: &Path) -> Option<String> {
+    let rel = dest.strip_prefix(drive).ok()?;
+    Some(
+        rel.components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// The device-relative paths the import manages for the current selection: every copied
+/// file, each cover's `.eink` sibling that exists, and each playlist `.m3u8` that exists.
+/// This is the manifest content after an import, and the `keep` set a mirror prunes
+/// against. Stats the device for the sibling/playlist files, so call it post-copy.
+pub(crate) fn managed_paths(
+    items: &[CopyItem],
+    drive: &Path,
+    playlists: &[(String, Vec<M3uEntry>)],
+) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for item in items {
+        if let Some(rel) = rel_of(&item.dest, drive) {
+            set.insert(rel);
+        }
+        if item.is_cover {
+            let eink = eink_path(&item.dest);
+            if eink.exists()
+                && let Some(rel) = rel_of(&eink, drive)
+            {
+                set.insert(rel);
+            }
+        }
+    }
+    for (name, _) in playlists {
+        let file = drive.join(format!("{}.m3u8", sanitize(Some(name), "Playlist")));
+        if file.exists()
+            && let Some(rel) = rel_of(&file, drive)
+        {
+            set.insert(rel);
+        }
+    }
+    set
+}
+
+/// Count the manifest-recorded files that a mirror would remove for a given `keep` set
+/// (manifest entries not kept), with their byte total. Conservative: `.m3u8` playlists
+/// are never counted here (the preview does not know the current playlist set), so this
+/// never over-reports a file the import would keep. Returns `(files, bytes)`.
+pub(crate) fn preview_extras(
+    drive: &Path,
+    manifest: &BTreeSet<String>,
+    keep: &BTreeSet<String>,
+) -> (usize, u64) {
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for rel in manifest.difference(keep) {
+        if rel.ends_with(".m3u8") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(drive.join(rel)) {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    (files, bytes)
+}
+
+/// Read the import manifest at `drive`: the device-relative paths a previous import
+/// recorded. Missing or unreadable yields an empty set (a first import).
+pub(crate) fn read_manifest(drive: &Path) -> BTreeSet<String> {
+    let Ok(body) = std::fs::read_to_string(drive.join(MANIFEST_NAME)) else {
+        return BTreeSet::new();
+    };
+    body.lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Write the import manifest (sorted, newline-delimited) at `drive`. Best-effort.
+pub(crate) fn write_manifest(drive: &Path, paths: &BTreeSet<String>) -> io::Result<()> {
+    let body: String = paths.iter().map(|p| format!("{p}\n")).collect();
+    std::fs::write(drive.join(MANIFEST_NAME), body)
+}
+
+/// Mirror: delete every manifest-listed file under `drive` that is NOT in `keep` (the
+/// device-relative paths the current selection manages), pruning now-empty parent
+/// directories too. Returns `(files_removed, bytes_removed)`. Only ever touches files
+/// THIS importer recorded in the manifest, so the user's own files on the device are
+/// never removed. The caller then rewrites the manifest to `keep`.
+pub(crate) fn prune_extras(
+    drive: &Path,
+    manifest: &BTreeSet<String>,
+    keep: &BTreeSet<String>,
+) -> (usize, u64) {
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for rel in manifest.difference(keep) {
+        let path = drive.join(rel);
+        let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if std::fs::remove_file(&path).is_ok() {
+            files += 1;
+            bytes += len;
+            remove_empty_dirs_up(drive, &path);
+        }
+    }
+    (files, bytes)
+}
+
+/// Remove now-empty directories from `file`'s parent up toward (but never including)
+/// `drive`, stopping at the first non-empty or non-removable one.
+fn remove_empty_dirs_up(drive: &Path, file: &Path) {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        if d == drive || !d.starts_with(drive) || std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +946,52 @@ mod tests {
         assert!(
             !drive.join("Empty.m3u8").exists(),
             "an all-missing playlist is not written"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn manifest_round_trips() {
+        let tmp = std::env::temp_dir().join(format!("soul-import-mani-{}", std::process::id()));
+        let drive = tmp.join("drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        assert!(read_manifest(&drive).is_empty(), "no manifest yet is empty");
+        let set: BTreeSet<String> = ["A/Album/01.flac", "A/Album/cover.eink"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        write_manifest(&drive, &set).unwrap();
+        assert_eq!(read_manifest(&drive), set);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn prune_extras_removes_only_deselected_manifest_files() {
+        let tmp = std::env::temp_dir().join(format!("soul-import-prune-{}", std::process::id()));
+        let drive = tmp.join("drive");
+        write(&drive.join("A/Keep/01.flac"), b"keep");
+        write(&drive.join("A/Drop/02.flac"), b"drop-me");
+        write(&drive.join("A/Drop/cover.eink"), b"eink");
+        write(&drive.join("user-notes.txt"), b"do not touch"); // not in the manifest
+
+        let manifest: BTreeSet<String> = ["A/Keep/01.flac", "A/Drop/02.flac", "A/Drop/cover.eink"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let keep: BTreeSet<String> = ["A/Keep/01.flac"].iter().map(|s| (*s).to_owned()).collect();
+
+        let (files, bytes) = prune_extras(&drive, &manifest, &keep);
+        assert_eq!(files, 2, "the two deselected manifest files are removed");
+        assert_eq!(bytes, (b"drop-me".len() + b"eink".len()) as u64);
+        assert!(drive.join("A/Keep/01.flac").exists(), "a kept file stays");
+        assert!(!drive.join("A/Drop/02.flac").exists());
+        assert!(
+            !drive.join("A/Drop").exists(),
+            "the now-empty album dir is pruned"
+        );
+        assert!(
+            drive.join("user-notes.txt").exists(),
+            "a file not in the manifest is never touched"
         );
         std::fs::remove_dir_all(&tmp).ok();
     }

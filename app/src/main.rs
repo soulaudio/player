@@ -1860,6 +1860,10 @@ struct State {
     import_diff: devices::DiffState,
     /// Whether a device import also writes the user's playlists as `.m3u8` (dev import).
     import_playlists: bool,
+    /// Whether a device import mirrors: after copying, removes previously-imported files
+    /// (tracked in the device's import manifest) no longer in the selection. Destructive
+    /// but scoped to files the importer itself placed; never the user's own files.
+    import_mirror: bool,
     /// Which device-dialog tab is showing (Info / Manage).
     devices_tab: devices::DeviceTab,
     /// Settings → Appearance (dev builds): hide the dev-only Device button from the
@@ -2365,6 +2369,7 @@ impl State {
             import_axis: devices::ImportAxis::default(),
             import_diff: devices::DiffState::default(),
             import_playlists: false,
+            import_mirror: false,
             devices_tab: devices::DeviceTab::default(),
             hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.

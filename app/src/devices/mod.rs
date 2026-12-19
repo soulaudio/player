@@ -414,6 +414,9 @@ pub(crate) fn import_library(s: &mut State) {
     // Mirror: after copying, prune device files (that THIS importer recorded in its
     // manifest) which are no longer in the selection. Never touches the user's own files.
     let mirror = s.import_mirror;
+    // Loudness the player already measured, to stamp into the baked device index (by
+    // audio key) so the device can normalize volume without re-decoding over USB.
+    let loudness = s.host.loudness_snapshot();
     let Some(ah) = s.app_handle.clone() else {
         return;
     };
@@ -456,7 +459,8 @@ pub(crate) fn import_library(s: &mut State) {
             // tree (after the copy and any mirror prune), so the device browses the
             // library fast and shows cover art. Best-effort: a bake failure leaves the
             // copied files intact, the device just falls back to walking the FAT.
-            summary.indexed = soul_player_host::device_catalog::bake_device_catalog(&dest).is_ok();
+            summary.indexed =
+                soul_player_host::device_catalog::bake_device_catalog(&dest, &loudness).is_ok();
             summary
         });
         ah.update(move |s: &mut State, _tx: &mut Tx| {

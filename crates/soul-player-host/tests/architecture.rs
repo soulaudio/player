@@ -47,6 +47,37 @@ fn rust_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
     }
 }
 
+/// Guard (#37): the crate is `deny(unsafe_code)`, and the one approved exception is the
+/// Win32 raw-volume format in `device_format/raw_volume.rs`. Any `unsafe` block / fn /
+/// impl in any OTHER source file is a regression of that isolation. A textual walk like
+/// the process guard above; comments are stripped so prose about "unsafe" never trips it.
+#[test]
+fn unsafe_is_isolated_to_raw_volume() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_sources(&src, &mut files);
+    let mut offenders = Vec::new();
+    for (path, text) in &files {
+        if path.ends_with("device_format/raw_volume.rs") {
+            continue; // the one sanctioned unsafe module
+        }
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("unsafe {")
+                || code.contains("unsafe fn")
+                || code.contains("unsafe impl")
+            {
+                offenders.push(format!("{}:{}", path.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "unsafe outside device_format::raw_volume (the crate is deny(unsafe_code); #37 \
+         isolation): {offenders:?}"
+    );
+}
+
 /// Every text-ish tracked file (source, scripts, CI, docs) under `dir`, recursively,
 /// skipping build/VCS output dirs. Used by the naming gate below.
 fn text_sources(dir: &Path, out: &mut Vec<PathBuf>) {

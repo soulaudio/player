@@ -145,6 +145,10 @@ soul-player-host = { path = "../crates/soul-player-host" }
 # one stays `#![forbid(unsafe_code)]`; lets the taskbar mark follow an OS theme flip.
 soul-window-icon = { path = "../crates/soul-window-icon" }
 anyhow = "1"
+# Self-elevation for the dev-only device SD format (#37): relaunch this exe elevated
+# (UAC on Windows) to do the privileged raw-volume FAT32 write. Cross-platform wrapper
+# (sudo/pkexec on Unix); the format itself is Windows-only today.
+runas = "1"
 # Per-user config dir, to persist settings across launches.
 dirs = "6"
 # Settings persistence (best practice): one structured TOML file in the OS config

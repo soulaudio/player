@@ -11,7 +11,10 @@ description = "Desktop assembly over soul-player-backend: sink selection, folder
 resolver = "3"
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`, so exactly ONE module (`device_format::raw_volume`) may
+# `#[allow(unsafe_code)]` for the Win32 raw-volume calls FAT32-formatting the device SD
+# needs (#37, approved). Isolation asserted by `tests/architecture.rs`.
+unsafe_code = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -47,6 +50,14 @@ soul-audio-catalog = { git = "https://github.com/soulaudio/core", branch = "main
 # backend uses; pulls `soul-audio-index [build]` + `artbake` transitively (already in
 # the backend's vetted graph).
 soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main" }
+# FAT32 formatter for the device SD (#37): Windows' own formatter refuses FAT32 >32 GB,
+# so we bake it with fatfs (no size limit; auto 32 KB clusters, firmware-safe). Same
+# fatfs the listener's storage-fat32 uses, so the device reads it. Format core is pure +
+# testable; the privileged raw-volume write is isolated in `device_format::raw_volume`.
+fatfs = "0.3"
+# Bridges a std `Read + Write + Seek` to fatfs's traits (and buffers I/O); the same
+# adapter the listener's storage-fat32 uses with fatfs.
+fscommon = "0.1"
 # The index baker (`write_index_to` / `bake_art`), so the device-catalog bake can stamp
 # loudness onto a scanned `CatalogInput` before writing (#51). `build` is already in the
 # backend's vetted graph (pulled transitively by soul-audio-import).
@@ -190,6 +201,18 @@ features = ["alsa-exclusive"]
 git = "https://github.com/soulaudio/core"
 branch = "main"
 features = ["coreaudio-exclusive"]
+
+# Win32 for the FAT32 raw-volume format (#37): lock + dismount + unlock the device SD
+# volume before writing a fresh filesystem. This is the ONLY unsafe in the crate,
+# isolated in `device_format::raw_volume`. Pinned to the app's windows 0.62 (resolver
+# unification).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -13,7 +13,7 @@ use rune::{Align, Cursor, El, Icon, ScrollSpec, col, el, icon, row, text};
 use crate::State;
 use crate::devices::{
     ConnectedDevice, DeviceTab, DiffState, FirmwareCheck, FirmwareUpdate, FlashProgress,
-    FlashState, ImportDiff, ImportProgress, ImportState, ImportSummary,
+    FlashState, FormatState, ImportDiff, ImportProgress, ImportState, ImportSummary,
 };
 use crate::theme::Palette;
 use crate::ui::{fx, radius, space, type_};
@@ -175,6 +175,112 @@ fn manage_body(c: &ConnectedDevice, s: &State, p: &Palette) -> El {
             p,
         ))
         .child(import_manage(s, p))
+        .child(format_manage(s, p))
+}
+
+/// Format SD card (#37): erase + reformat the device card as FAT32 (for a fresh or
+/// corrupt card). Destructive + privileged, so it gates behind a typed confirmation and
+/// runs via a UAC-elevated self-relaunch.
+fn format_manage(s: &State, p: &Palette) -> El {
+    let mut body = col()
+        .gap(space::SM)
+        .child(section_header(&icons::DISK, "Format SD card", p));
+    match &s.format {
+        FormatState::Idle => {
+            body = body
+                .child(
+                    text(
+                        "Erase the card and reformat it as FAT32 (for a fresh or corrupt \
+                         card). This deletes everything on it."
+                            .to_string(),
+                    )
+                    .font(type_::CAPTION)
+                    .color(p.text_secondary)
+                    .wrap(),
+                )
+                .child(dialog::button(
+                    "device-format",
+                    "Format SD card…".to_string(),
+                    false,
+                    true,
+                    p,
+                    |s: &mut State| s.format = FormatState::Arming,
+                ));
+        }
+        FormatState::Arming => {
+            let armed = s.format_confirm.text.trim().eq_ignore_ascii_case("format");
+            body = body
+                .child(
+                    text(
+                        "This ERASES everything on the device SD card and reformats it \
+                         FAT32. Type FORMAT to confirm; Windows will then ask for admin."
+                            .to_string(),
+                    )
+                    .font(type_::CAPTION)
+                    .color(p.danger)
+                    .wrap(),
+                )
+                .child(crate::views::library::search_box(
+                    &s.format_confirm,
+                    "device-format-confirm",
+                    "Type FORMAT".to_string(),
+                    p,
+                    |st: &mut State| &mut st.format_confirm,
+                ))
+                .child(
+                    row()
+                        .center_y()
+                        .gap(space::SM)
+                        .flex_wrap()
+                        .child(dialog::button(
+                            "device-format-cancel",
+                            "Cancel".to_string(),
+                            false,
+                            true,
+                            p,
+                            |s: &mut State| {
+                                s.format = FormatState::Idle;
+                                s.format_confirm = rune::TextEdit::new("");
+                            },
+                        ))
+                        .child(dialog::button(
+                            "device-format-go",
+                            "Erase & format".to_string(),
+                            true,
+                            armed,
+                            p,
+                            |s: &mut State| crate::devices::format_device(s),
+                        )),
+                );
+        }
+        FormatState::Running => {
+            body = body.child(dialog::progress_bar_indeterminate(
+                s.scan_anim,
+                "Formatting… confirm the Windows admin prompt.".to_string(),
+                p,
+            ));
+        }
+        FormatState::Succeeded => {
+            body = body.child(badge(
+                p.online,
+                "Card reformatted as FAT32 (now empty; re-import to refill).".to_string(),
+                p,
+            ));
+        }
+        FormatState::Failed(e) => {
+            body = body
+                .child(text(e.clone()).font(type_::CAPTION).color(p.danger).wrap())
+                .child(dialog::button(
+                    "device-format",
+                    "Try again".to_string(),
+                    false,
+                    true,
+                    p,
+                    |s: &mut State| s.format = FormatState::Arming,
+                ));
+        }
+    }
+    body
 }
 
 /// Firmware-update block: installed version, update status, and the Update button.

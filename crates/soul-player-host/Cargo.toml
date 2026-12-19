@@ -42,6 +42,11 @@ soul-audio-lyrics = { git = "https://github.com/soulaudio/core", branch = "main"
 # The catalog's on-disk `LoudnessRec` the store stamps a bake with: a rescan converts
 # the host's live `TrackLoudness` map into it before handing the scan to the store.
 soul-audio-catalog = { git = "https://github.com/soulaudio/core", branch = "main" }
+# Scan + bake the device's firmware-read catalog (`.soulidx` + `art.blob`) after a
+# library import, via `soul_audio_import::export` (#51). Same scan->bake pipeline the
+# backend uses; pulls `soul-audio-index [build]` + `artbake` transitively (already in
+# the backend's vetted graph).
+soul-audio-import = { git = "https://github.com/soulaudio/core", branch = "main" }
 soul-audio-core = { git = "https://github.com/soulaudio/core", branch = "main" }
 # Shared no_std streaming loudness analyzer: the DspSink runs its LiveLoudnessMeter on the
 # pre-chain signal for the UI's real-time loudness/peak meter.

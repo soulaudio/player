@@ -1,13 +1,13 @@
-//! Library import: copy a source music tree onto the device's (writable) drive, and
-//! for each album cover also write an e-ink rendering of it for the device's panel.
+//! Library import: copy a source music tree onto the device's (writable) drive.
 //!
 //! The device enumerates as a read-write USB mass-storage drive (firmware WRITE(10),
 //! #102 Phase 1b), so importing a library is, at bottom, a file-tree copy to that
-//! drive. The value the player adds on top is the cover transform: album art is
-//! decoded + grayscale-quantized for the e-ink panel and written next to the copy as a
-//! compact `.eink` file. The decode (ADR 0003's single decoder) lives in
-//! `crate::media::eink_export`; this module only walks, copies, and calls it, so it
-//! names no image decoder and stays testable with plain byte fixtures.
+//! drive, laid out `Artist/Album/file` with each album's cover image alongside. After
+//! the copy, the firmware-read catalog (`.soulidx` + `art.blob`, including the 1-bpp
+//! panel cover art) is baked from the device tree by
+//! `soul_player_host::device_catalog`, so this module only walks and copies and names
+//! no image decoder. Also writes `.m3u8` playlists and a `.soul-import.manifest` that
+//! scopes the mirror sync.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 /// Cover-art basenames (without extension) the import recognises, lowercased. These
 /// are the conventional "folder image" names embedded music players already use.
 const COVER_STEMS: &[&str] = &["cover", "folder", "front", "album"];
-/// Image extensions the app's decoder handles that we will transform for e-ink.
+/// Image extensions recognised as album covers (the catalog bake decodes these into
+/// the device's `art.blob` panel art).
 const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 /// What an import did, for the dialog's summary line.
@@ -27,13 +28,16 @@ pub(crate) struct ImportSummary {
     pub(crate) files: usize,
     /// Files already present (same size) and skipped, i.e. a resumed/repeat import.
     pub(crate) skipped: usize,
-    /// Album covers with an `.eink` rendering on the device (rendered now or already
-    /// present).
+    /// Album cover image files copied to the device (the panel art is baked from these
+    /// into `art.blob` by the catalog step).
     pub(crate) covers: usize,
     /// Playlists written to the device as `.m3u8` (0 unless the toggle was on).
     pub(crate) playlists: usize,
     /// Files removed from the device by a mirror sync (0 unless mirror was on).
     pub(crate) removed: usize,
+    /// Whether the firmware-read catalog (`.soulidx` + `art.blob`) was baked onto the
+    /// device after the copy.
+    pub(crate) indexed: bool,
     /// Total bytes the selection occupies on the device (copied plus skipped).
     pub(crate) bytes: u64,
 }
@@ -126,7 +130,8 @@ pub(crate) struct CopyItem {
     pub(crate) src: PathBuf,
     /// Absolute destination path (device root + the source-relative path).
     pub(crate) dest: PathBuf,
-    /// Whether this file is a recognised album cover (gets an `.eink` sibling).
+    /// Whether this file is a recognised album cover image (tallied in the summary; the
+    /// device panel art is baked from it into `art.blob` by the catalog step).
     pub(crate) is_cover: bool,
 }
 
@@ -177,14 +182,10 @@ fn is_cover(path: &Path) -> bool {
     }
 }
 
-/// The `.eink` sibling path for a cover copy (same path, extension replaced).
-fn eink_path(dest: &Path) -> PathBuf {
-    dest.with_extension("eink")
-}
-
-/// Import the music tree under `src` onto the device root `dest`, copying every file
-/// and writing an `.eink` rendering next to each recognised cover. Blocking: run on a
-/// worker thread. Streams [`ImportProgress`] to `report`.
+/// Import the music tree under `src` onto the device root `dest`, copying every file.
+/// Device cover art + the fast index are baked separately from the copied tree (see
+/// `soul_player_host::device_catalog`). Blocking: run on a worker thread. Streams
+/// [`ImportProgress`] to `report`.
 pub(crate) fn run(
     src: &Path,
     dest: &Path,
@@ -246,14 +247,12 @@ pub(crate) fn copy_items(
         }
         summary.bytes += *src_len;
 
-        // Covers get an e-ink sibling; (re)generate it if missing so a resumed or
-        // repeat import still ends with every decodable cover rendered. An undecodable
-        // cover is still copied as a plain file, it just gets no rendering.
+        // Cover image files are copied verbatim like any other file; the device cover
+        // art (`art.blob`, 1-bpp) is baked afterwards by `bake_device_catalog` from the
+        // covers now on the device, so nothing per-file is written here. We just tally
+        // how many album covers landed.
         if item.is_cover {
-            let eink = eink_path(&item.dest);
-            if eink.exists() || render_eink(&item.src, &eink) {
-                summary.covers += 1;
-            }
+            summary.covers += 1;
         }
         report(ImportProgress::Copying {
             done_files: i + 1,
@@ -317,15 +316,6 @@ fn part_path(dest: &Path) -> PathBuf {
     name.push(".");
     name.push(PART_SUFFIX);
     dest.with_file_name(name)
-}
-
-/// Decode `src`'s image and write its e-ink rendering to `eink`. Best-effort: returns
-/// `false` if the image can't be decoded (ADR 0003's single decoder) or the write fails.
-fn render_eink(src: &Path, eink: &Path) -> bool {
-    std::fs::read(src)
-        .ok()
-        .and_then(|data| crate::media::eink_export::eink_blob(&data))
-        .is_some_and(|blob| std::fs::write(eink, blob).is_ok())
 }
 
 /// One library track to import: its source file, plus the artist/album the device
@@ -494,9 +484,10 @@ fn rel_of(dest: &Path, drive: &Path) -> Option<String> {
 }
 
 /// The device-relative paths the import manages for the current selection: every copied
-/// file, each cover's `.eink` sibling that exists, and each playlist `.m3u8` that exists.
-/// This is the manifest content after an import, and the `keep` set a mirror prunes
-/// against. Stats the device for the sibling/playlist files, so call it post-copy.
+/// file (tracks and cover images) and each playlist `.m3u8` that exists. This is the
+/// manifest content after an import, and the `keep` set a mirror prunes against. Stats
+/// the device for the playlist files, so call it post-copy. The baked `.soulidx` catalog
+/// is not tracked here: it is regenerated wholesale on every import, not pruned.
 pub(crate) fn managed_paths(
     items: &[CopyItem],
     drive: &Path,
@@ -506,14 +497,6 @@ pub(crate) fn managed_paths(
     for item in items {
         if let Some(rel) = rel_of(&item.dest, drive) {
             set.insert(rel);
-        }
-        if item.is_cover {
-            let eink = eink_path(&item.dest);
-            if eink.exists()
-                && let Some(rel) = rel_of(&eink, drive)
-            {
-                set.insert(rel);
-            }
         }
     }
     for (name, _) in playlists {
@@ -647,19 +630,20 @@ mod tests {
         let mut last = None;
         let summary = run(&src, &dest, |p| last = Some(p)).unwrap();
         assert_eq!(summary.files, 2);
-        assert_eq!(summary.covers, 1);
-        // The audio and the cover were copied verbatim.
+        assert_eq!(summary.covers, 1, "one album cover image copied");
+        // The audio and the cover were copied verbatim (panel art is baked separately
+        // into art.blob, not written per-file here).
         assert_eq!(
             std::fs::read(dest.join("A/Album/01.flac")).unwrap(),
             b"the-audio"
         );
-        // The e-ink rendering sits next to the cover.
-        let eink = dest.join("A/Album/cover.eink");
-        assert!(eink.exists(), "eink sibling written");
         assert!(
-            std::fs::read(&eink)
-                .unwrap()
-                .starts_with(crate::media::eink_export::EINK_MAGIC)
+            dest.join("A/Album/cover.png").exists(),
+            "cover image copied"
+        );
+        assert!(
+            !dest.join("A/Album/cover.eink").exists(),
+            "no per-file .eink sibling is written"
         );
         assert_eq!(last, Some(ImportProgress::Done(summary)));
         std::fs::remove_dir_all(&tmp).ok();
@@ -680,12 +664,12 @@ mod tests {
         let summary = run(&src, &dest, |_| {}).expect("import to the device");
         assert_eq!(summary.files, 2);
         assert_eq!(summary.covers, 1);
-        // Read it back off the device: the audio verbatim, and an e-ink cover sibling.
+        // Read it back off the device: the audio and the cover image, verbatim.
         assert_eq!(
             std::fs::read(dest.join("Artist/Album/track.flac")).unwrap(),
             b"audio-bytes"
         );
-        assert!(dest.join("Artist/Album/cover.eink").exists());
+        assert!(dest.join("Artist/Album/cover.png").exists());
 
         // Resume: a second run over the same device destination copies nothing and
         // skips both files (idempotent), leaving no `.soulpart` temp behind.
@@ -803,17 +787,28 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_that_does_not_decode_is_still_copied() {
+    fn a_cover_image_is_copied_verbatim() {
         let tmp = std::env::temp_dir().join(format!("soul-import-bad-{}", std::process::id()));
         let src = tmp.join("src");
         let dest = tmp.join("dest");
+        // Even a byte blob that is not a decodable image is copied as a plain file; the
+        // catalog bake decides later whether it yields panel art.
         write(&src.join("cover.jpg"), b"not a real jpeg");
 
         let summary = run(&src, &dest, |_| {}).unwrap();
         assert_eq!(summary.files, 1);
-        assert_eq!(summary.covers, 0, "undecodable cover gets no eink");
-        assert!(dest.join("cover.jpg").exists(), "but is still copied");
-        assert!(!dest.join("cover.eink").exists());
+        assert_eq!(
+            summary.covers, 1,
+            "the cover image file is copied + tallied"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("cover.jpg")).unwrap(),
+            b"not a real jpeg"
+        );
+        assert!(
+            !dest.join("cover.eink").exists(),
+            "no per-file .eink sibling is written"
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 

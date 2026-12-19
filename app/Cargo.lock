@@ -5956,6 +5956,7 @@ dependencies = [
  "soul-audio-core",
  "soul-audio-desktop",
  "soul-audio-dsp",
+ "soul-audio-import",
  "soul-audio-library",
  "soul-audio-loudness",
  "soul-audio-lyrics",

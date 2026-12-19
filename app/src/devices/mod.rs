@@ -452,6 +452,11 @@ pub(crate) fn import_library(s: &mut State) {
                 old.union(&managed).cloned().collect()
             };
             let _ = import::write_manifest(&dest, &new_manifest);
+            // Bake the firmware-read catalog (.soulidx + art.blob) from the final device
+            // tree (after the copy and any mirror prune), so the device browses the
+            // library fast and shows cover art. Best-effort: a bake failure leaves the
+            // copied files intact, the device just falls back to walking the FAT.
+            summary.indexed = soul_player_host::device_catalog::bake_device_catalog(&dest).is_ok();
             summary
         });
         ah.update(move |s: &mut State, _tx: &mut Tx| {

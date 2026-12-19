@@ -25338,6 +25338,7 @@ fn device_import_shows_a_progress_bar_while_copying() {
             covers: 1,
             playlists: 0,
             removed: 0,
+            indexed: true,
             bytes: 1_000_000,
         });
     });

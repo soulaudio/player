@@ -18,6 +18,10 @@ const _: () = assert!(
 );
 
 pub mod analyzer;
+// Bake the Listener's on-SD catalog (`.soulidx` + `art.blob`) for an imported tree,
+// reusing the shared scan+bake pipeline (#51). The firmware reads this instead of
+// walking the FAT.
+pub mod device_catalog;
 pub mod device_transport;
 // e-ink cover transform (#105): downscale + greyscale-quantize decoded album art
 // for the device's e-ink panel. Pure pixel math, host-tested; the import pipeline

@@ -25339,6 +25339,7 @@ fn device_import_shows_a_progress_bar_while_copying() {
             playlists: 0,
             removed: 0,
             indexed: true,
+            dsp: false,
             bytes: 1_000_000,
         });
     });
@@ -25487,6 +25488,36 @@ fn device_import_mirror_toggle_flips_the_flag() {
     assert!(
         rt.state.import_mirror,
         "pressing the toggle enables mirror mode"
+    );
+}
+
+/// The "copy EQ/DSP profiles" toggle renders and flips `import_dsp` when pressed.
+#[test]
+fn device_import_dsp_toggle_flips_the_flag() {
+    let mut s = State::new(PlayerHandle::offline());
+    s.devices = crate::devices::test_connected_device();
+    s.devices_open = true;
+    s.devices_tab = crate::devices::DeviceTab::Manage;
+    s.library = synth_tracks(2);
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(s, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.find("device-import-dsp").is_some(),
+        "the EQ/DSP profiles toggle renders"
+    );
+    assert!(!rt.state.import_dsp, "off by default");
+    click_key(&mut rt, "device-import-dsp");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.import_dsp,
+        "pressing the toggle enables EQ/DSP profile copy"
     );
 }
 

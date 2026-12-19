@@ -1864,6 +1864,9 @@ struct State {
     /// (tracked in the device's import manifest) no longer in the selection. Destructive
     /// but scoped to files the importer itself placed; never the user's own files.
     import_mirror: bool,
+    /// Whether a device import also writes the player's EQ/DSP profiles to the device
+    /// (as the shared `soul-audio-dsp` portable JSON the firmware reads).
+    import_dsp: bool,
     /// Which device-dialog tab is showing (Info / Manage).
     devices_tab: devices::DeviceTab,
     /// Settings → Appearance (dev builds): hide the dev-only Device button from the
@@ -2370,6 +2373,7 @@ impl State {
             import_diff: devices::DiffState::default(),
             import_playlists: false,
             import_mirror: false,
+            import_dsp: false,
             devices_tab: devices::DeviceTab::default(),
             hide_device_manager: config::load_hide_device_manager(),
             // Set from `logging::begin_session()` in `main`; `false` in tests.

@@ -21,7 +21,7 @@ use soul_player_host::{
 // The persisted profile/chain exchange format now lives in the shared `soul-audio-dsp`
 // crate (re-exported through the host), so the DAP reads the identical shapes. This
 // module keeps only the file I/O over them.
-use soul_player_host::format::{BandCfg, DspUnitCfg, ProfileCfg};
+use soul_player_host::format::{BandCfg, DspUnitCfg, ProfileCfg, ProfileSetCfg};
 
 use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
 
@@ -1594,6 +1594,13 @@ pub fn profile_to_json(p: &Profile) -> Result<String, serde_json::Error> {
 /// from a newer build still imports what this build understands).
 pub fn profile_from_json(text: &str) -> Result<Profile, serde_json::Error> {
     Ok(serde_json::from_str::<ProfileCfg>(text)?.to_profile())
+}
+
+/// Serialize a whole [`ProfileSet`] (every profile + the active index) to the portable
+/// JSON exchange format the DAP reads. Used by the device import to write the player's
+/// EQ/DSP profiles onto the device so it reproduces the same sound.
+pub fn profiles_to_json(set: &ProfileSet) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&ProfileSetCfg::from_set(set))
 }
 
 /// Persist the audio profiles + active index. Also mirrors the active profile's chain

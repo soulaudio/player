@@ -417,6 +417,13 @@ pub(crate) fn import_library(s: &mut State) {
     // Loudness the player already measured, to stamp into the baked device index (by
     // audio key) so the device can normalize volume without re-decoding over USB.
     let loudness = s.host.loudness_snapshot();
+    // The player's EQ/DSP profiles in the shared exchange JSON the firmware reads, to
+    // write onto the device (opt-in) so it reproduces the same sound.
+    let dsp_json = if s.import_dsp {
+        crate::config::profiles_to_json(&s.profile_set).ok()
+    } else {
+        None
+    };
     let Some(ah) = s.app_handle.clone() else {
         return;
     };
@@ -461,6 +468,12 @@ pub(crate) fn import_library(s: &mut State) {
             // copied files intact, the device just falls back to walking the FAT.
             summary.indexed =
                 soul_player_host::device_catalog::bake_device_catalog(&dest, &loudness).is_ok();
+            // Write the player's EQ/DSP profiles next to the catalog (opt-in). The bake
+            // above created `.soulidx/`; the firmware reads this shared exchange JSON.
+            if let Some(json) = &dsp_json {
+                summary.dsp =
+                    std::fs::write(dest.join(".soulidx").join("profiles.json"), json).is_ok();
+            }
             summary
         });
         ah.update(move |s: &mut State, _tx: &mut Tx| {
@@ -687,6 +700,11 @@ pub(crate) fn toggle_import_mirror(s: &mut State) {
     s.import_mirror = !s.import_mirror;
 }
 
+/// Toggle whether a device import also writes the player's EQ/DSP profiles to the device.
+pub(crate) fn toggle_import_dsp(s: &mut State) {
+    s.import_dsp = !s.import_dsp;
+}
+
 /// Add or remove a set of albums (by key) from the import selection. Used by the
 /// checklist's "select all / clear" over whatever albums are currently visible (so it
 /// respects an active search filter).
@@ -715,6 +733,7 @@ pub(crate) fn close_device_dialog(s: &mut State) {
     s.import_diff = DiffState::Idle;
     s.import_playlists = false;
     s.import_mirror = false;
+    s.import_dsp = false;
     check_update(s);
 }
 

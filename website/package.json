@@ -12,6 +12,6 @@
     "preview": "astro preview"
   },
   "devDependencies": {
-    "astro": "^7.0.0"
+    "astro": "^7.5.2"
   }
 }

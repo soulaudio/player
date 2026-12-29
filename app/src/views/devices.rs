@@ -1106,7 +1106,7 @@ fn flash_steps(active: usize, p: &Palette) -> El {
             row()
                 .center_y()
                 .gap(space::XS)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                .child(el().size(8.0, 8.0).radius(radius::XS).fill(dot))
                 .child(text((*label).to_string()).font(type_::CAPTION).color(fg)),
         );
     }
@@ -1184,7 +1184,7 @@ fn badge(dot: rune::Color, label: String, p: &Palette) -> El {
     row()
         .center_y()
         .gap(space::XS)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+        .child(el().size(8.0, 8.0).radius(radius::XS).fill(dot))
         .child(text(label).font(type_::CAPTION).color(p.text_secondary))
 }
 

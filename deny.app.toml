@@ -40,4 +40,6 @@ allow-git = [
   # The Rune UI framework is consumed as a pinned git rev: it is pre-release and
   # not published to crates.io, so there is no registry version to depend on.
   "https://github.com/anomalyco/rune",
+  # The device USB protocol crate (via soul-player-host), a pinned listener rev.
+  "https://github.com/soulaudio/listener",
 ]

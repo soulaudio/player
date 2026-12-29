@@ -1,8 +1,8 @@
-# 0019. Artist and album names are navigable links
+# ADR 0019: Artist and album names are navigable links
 
-## Status
-
-Accepted (2026-12-12).
+- Status: Accepted
+- Date: 2026-12-12
+- Enforced by: `artist_and_album_names_are_navigable_links` in `app/src/arch_tests.rs`
 
 ## Context
 

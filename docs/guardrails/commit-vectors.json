@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "about": "Shared test cases for the datadir commit / PR-title convention (docs/conventions/commits.md in datadir/infrastructure). Every repo's checker must accept every valid case and reject every invalid case. Keep copies byte-identical (task conventions:check).",
+  "commit": {
+    "valid": [
+      "feat(healthly): cap trial fixes at 250",
+      "fix: handle empty product picker",
+      "chore(guardrails): ADRs, guardrail docs, hooks, size limits",
+      "docs(agents): Healthly pricing notes",
+      "ux(trailkeeper,cadence): ask for a review after a restore",
+      "release(cadence): v3.4.2",
+      "feat(api)!: drop the v1 endpoints",
+      "ops(docuseal): reset the owner password as code",
+      "deps: bump vitest to 3.2.4",
+      "refactor(core/storage): split the adapter",
+      "fix(seo-health): keep IndexNow keys per shop\n\nThe key was shared by all shops.\n\nRefs: PORT-269",
+      "feat(web): add the sale planner\n\nSee https://example.org/acme/shop/pulls/847 for the full context of this change, which is a very long line on purpose.\n\nCloses: PORT-189",
+      "fix(x): y\n\nCo-Authored-By: Jane Doe <jane.doe@example.org>",
+      "Merge pull request 'feat(x): y' (#845) from feat/x into main",
+      "Merge branch 'main' into port-12-x",
+      "Revert \"feat(x): y\"\n\nThis reverts commit 0123456789abcdef.",
+      "fixup! feat(x): y",
+      "squash! feat(x): y"
+    ],
+    "invalid": [
+      ["PORT-12 add guardrails", "no type"],
+      ["Added guardrails", "no type"],
+      ["feat add guardrails", "no colon"],
+      ["feat(x):add y", "no space after colon"],
+      ["feat(x): ", "empty subject"],
+      ["feat(x): add y.", "subject ends with a period"],
+      ["feat(x): ADD GUARDRAILS", "subject all upper case"],
+      ["Feat(x): add y", "type not lower case"],
+      ["feature(x): add y", "type not in the list"],
+      ["wip: stuff", "type not in the list"],
+      ["feat(X): add y", "scope not lower case"],
+      ["feat(x): add a subject that is far too long for the header limit because it keeps going on and on and on", "header over 100 characters"],
+      ["feat(x): add y\nbody without a blank line", "no blank line before the body"],
+      ["feat(x): add y\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "AI attribution"],
+      ["fix(x): y\n\nGenerated with Claude Code", "AI attribution"],
+      ["fix(x): y\n\nCo-authored-by: multica-agent <agent@multica.ai>", "AI attribution"],
+      ["fix(x): y\n\nCo-Authored-By: GPT-5 Codex <codex@openai.com>", "AI attribution"]
+    ]
+  },
+  "pr_title": {
+    "valid": [
+      "feat(healthly): cap trial fixes at 250 (PORT-269)",
+      "chore(guardrails): ADRs, guardrail docs, hooks, size limits (PORT-321)",
+      "fix: two related bugs (PORT-1, PORT-2)",
+      "docs(gtm): listing plan-features sync driver (PORT-325)",
+      "feat(multica)!: new delivery workflow (DATA-7)"
+    ],
+    "invalid": [
+      ["PORT-269 feat(healthly): cap trial fixes", "key at the start: not a conventional header"],
+      ["feat(healthly): cap trial fixes", "no key"],
+      ["feat(healthly): cap trial fixes PORT-269", "key not in parentheses at the end"],
+      ["feat(healthly): (PORT-269) cap trial fixes", "key not at the end"],
+      ["feat(healthly): cap trial fixes (port-269)", "key not upper case"],
+      ["feat(healthly): add a title that is just a bit too long to fit a squash commit header (PORT-269)", "over 90 characters"],
+      ["Healthly trial cap (PORT-269)", "no type"]
+    ]
+  },
+  "main_commit": {
+    "about": "Headers as they land on main after a squash merge (title + ' (#n)'). Merge commits are legacy and accepted.",
+    "valid": [
+      "feat(healthly): cap trial fixes at 250 (PORT-269) (#845)",
+      "fix: handle empty picker (#12)",
+      "Merge pull request 'feat(x): y' (#845) from feat/x into main",
+      "release(cadence): v3.4.2"
+    ],
+    "invalid": [
+      ["PORT-269 feat(healthly): cap trial fixes (#845)", "not conventional"],
+      ["Storefront branding: paid Remove branding (#844)", "no type"]
+    ]
+  }
+}

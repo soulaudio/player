@@ -1,0 +1,17 @@
+[package]
+name = "guardrail-tests"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Repo-standard guardrail tests: ADR coverage, ADR 0021+ tests, size limits, toolchain pins, agent config."
+
+# The tests live in tests/; the library is empty. A separate crate (not xtask)
+# because integration tests of a binary crate rebuild that binary, and on Windows
+# `cargo xtask verify` cannot overwrite its own running xtask.exe.
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

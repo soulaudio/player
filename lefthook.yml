@@ -1,43 +1,72 @@
-# Git hooks for the Soul Audio desktop player. Requires the lefthook binary;
-# enable per clone with `lefthook install`.
+# Git hooks for the Soul Audio desktop player (docs/guardrails/gates.md).
+# Requires the lefthook binary. Enable per clone with `lefthook install`, unless
+# you use a global `core.hooksPath` dispatcher that already runs lefthook (then
+# do not run `lefthook install`: it would target the global directory).
 #
 # The heavy lifting lives in the pure-Rust `xtask` crate (`cargo xtask ...`), so
 # it behaves identically on every OS and scopes work to the CHANGED workspaces.
-# -ng is six separate cargo workspaces; the xtask routes each changed file to the
-# workspace that owns it and runs that workspace on its own toolchain (app/ is
-# nightly, the rest are stable).
+# The repo has six separate cargo workspaces; the xtask routes each changed file
+# to the workspace that owns it and runs that workspace on its own toolchain
+# (app/ is nightly, the rest are stable).
 
-# Commit-message policy: Conventional Commits + a clean history (no AI /
-# attribution trailers). `{1}` is the commit-message file git passes in.
+# Commit-message convention (ADR 0021, docs/guardrails/workflow.md). `{1}` is the
+# commit-message file git passes in.
 commit-msg:
   commands:
     policy:
-      run: sh scripts/commit-msg.sh {1}
+      run: cargo xtask check-commit-msg {1}
 
-# Fast pre-commit: fmt-check + cargo-machete across all workspaces (both quick),
-# then clippy the workspaces with STAGED changes. A repo-infra change (root
-# Cargo.toml, .github, xtask, lefthook, .cargo, clippy.toml, deny*) clippies all.
+# Fast pre-commit: format the staged Rust files and re-stage them; then
+# fmt-check + cargo-machete across all workspaces (both quick) and clippy the
+# workspaces with STAGED changes. A repo-infra change (root Cargo.toml, .github,
+# xtask, lefthook, .cargo, clippy.toml, deny*) clippies all.
 pre-commit:
-  parallel: true
+  piped: true
   commands:
+    fmt:
+      priority: 1
+      glob: "*.rs"
+      # dsdgen is edition 2021; every other workspace is 2024.
+      exclude:
+        - "scripts/demo-library/dsdgen/**"
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
     checks:
+      priority: 2
       glob: "*.{rs,toml}"
       run: cargo xtask precommit
     # Prose style: no em dashes. A cheap grep, kept separate from the Rust gate.
     em-dashes:
+      priority: 3
       run: sh scripts/check-em-dashes.sh
     # Secret scan over the staged diff, so a leaked credential is stopped before
     # the commit instead of after. Best-effort: skips (with a hint) if gitleaks
     # is not installed. The authoritative gate is the CI - Security gitleaks job.
     secrets:
+      priority: 4
       run: sh scripts/gitleaks-precommit.sh
 
-# Thorough gate before pushing: fmt + offline cargo-deny (bans/licenses/sources,
-# no network), then clippy + tests for the changed workspaces, plus the always-on
-# backend architecture test. A repo-infra change runs the full local gate. CI is
-# the authoritative backstop (advisories, the full cross-platform matrix, jscpd,
-# gitleaks, and the app head's headless UI tests).
+# Thorough gate before pushing:
+# - gate: fmt + offline cargo-deny (bans/licenses/sources, no network), then
+#   clippy + tests for the changed workspaces, plus the always-on backend
+#   architecture test. A repo-infra change runs the full local gate.
+# - guardrails (every push, docs-only included): the commit checker vs the
+#   shared vectors, the ADR coverage gate + per-ADR tests, size limits, toolchain
+#   pins, and the agent-config check.
+# CI is the authoritative backstop (advisories, the full cross-platform matrix,
+# jscpd, gitleaks, and the app head's headless UI tests).
 pre-push:
+  piped: true
   commands:
     gate:
+      priority: 1
       run: cargo xtask verify
+    commit-vectors:
+      priority: 2
+      run: cargo xtask commit-vectors
+    adr-size-toolchain:
+      priority: 3
+      run: cargo test -p guardrail-tests --test adr --test adr_0021_commit_convention --test adr_0022_agent_config --test adr_0023_size_and_toolchain
+    agent-config:
+      priority: 4
+      run: python3 scripts/guardrails/agent-config-check.py .

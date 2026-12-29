@@ -32,12 +32,18 @@ These are enforced by CI, so it is cheaper to know them up front:
 ## Pull requests
 
 - Branch off `main`.
-- PR titles follow [Conventional Commits](https://www.conventionalcommits.org)
-  (`fix(output): ...`, `feat(library): ...`). CI checks this.
+- PR titles and commit messages follow [Conventional Commits](https://www.conventionalcommits.org)
+  (`fix(output): ...`, `feat(library): ...`), max 90 characters for a title. The exact rules
+  (types, scope, no AI attribution) are in
+  [docs/guardrails/workflow.md](docs/guardrails/workflow.md). CI checks the title and every
+  commit. Maintainers may end a title with an issue key, `(KEY-12)`; you can leave it out.
+- PRs are merged by squash only, so the PR title becomes the commit on `main`.
 - Keep a PR to one change. Two unrelated fixes are two PRs.
 - Say what you did and why. If it is a bug fix, say how to reproduce the bug.
 - Run `cargo test` and `cargo clippy` locally first. CI runs on Linux, macOS, and
   Windows, so a green local run is a good sign but not a guarantee.
+- The git hooks in `lefthook.yml` run the same checks before a commit and a push; see
+  [docs/guardrails/gates.md](docs/guardrails/gates.md).
 
 ## Reporting bugs
 

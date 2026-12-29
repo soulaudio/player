@@ -10,6 +10,10 @@ in its doc comment **and in its failure message**, so a violation points you str
 back here. The rule is: a decision worth an ADR is worth a test; a test that guards an
 architectural boundary is worth an ADR. `architecture_decisions_are_all_recorded`
 (in `app/src/arch_tests.rs`) keeps this directory and the enforcing tests in sync.
+`crates/guardrail-tests/tests/adr.rs` is the coverage gate that runs on every push and PR:
+line 3 of every ADR is a valid `- Status:` line, every ADR is in the index below and cited
+by a test, ADRs from 0021 on have their own `crates/guardrail-tests/tests/adr_NNNN_<topic>.rs`,
+and no test there is empty or ignored. See [docs/guardrails/adr.md](../guardrails/adr.md).
 
 ## Format
 
@@ -49,6 +53,9 @@ architectural boundary is worth an ADR. `architecture_decisions_are_all_recorded
 | [0018](0018-aac-is-deliberately-not-decodable.md) | AAC and HE-AAC are deliberately not decodable (patent) | `crates/soul-player-host/tests/format_matrix_e2e.rs` |
 | [0019](0019-names-are-navigable-links.md) | Artist and album names are navigable links | `app/src/arch_tests.rs` |
 | [0020](0020-device-ops-use-in-process-pure-rust-usb.md) | Device firmware operations run in-process over pure-Rust USB (no external toolchain) | `crates/soul-player-host/tests/architecture.rs` |
+| [0021](0021-commits-and-pr-titles-follow-the-shared-convention.md) | Commits and PR titles follow the shared convention | `crates/guardrail-tests/tests/adr_0021_commit_convention.rs` |
+| [0022](0022-agent-config-lives-in-the-repo.md) | Agent config lives in the repo | `crates/guardrail-tests/tests/adr_0022_agent_config.rs` |
+| [0023](0023-size-limits-and-toolchain-pins-are-gates.md) | Size limits and the toolchain pins are gates | `crates/guardrail-tests/tests/adr_0023_size_and_toolchain.rs` |
 
 Policy guards that fail the build but are not architecture boundaries (i18n string
 completeness in `app/src/i18n_tests.rs`, release-mode perf-budget ratios in

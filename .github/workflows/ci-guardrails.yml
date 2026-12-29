@@ -1,0 +1,62 @@
+name: CI - Guardrails
+
+# The repo-standard checks, on every PR and push to main, docs-only changes
+# included (docs/guardrails/gates.md). Mirrors the pre-push hook's guardrail
+# commands; the build/test gate itself is ci-main.yml. Root workspace only
+# (stable toolchain, the dependency-free xtask crate), so no system libraries.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guardrails-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    name: guardrails (conventions, ADRs, size, toolchain, agent config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # Full history: the PR commit range and the landed headers need it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Commit checker vs the shared vectors (ADR 0021)
+        run: cargo xtask commit-vectors
+
+      - name: PR commits (merge-base..HEAD)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE"
+          cargo xtask check-commits "origin/$BASE..HEAD"
+
+      - name: Landed headers on main
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            cargo xtask check-main "$BEFORE..HEAD"
+          else
+            cargo xtask check-main "HEAD~1..HEAD"
+          fi
+
+      - name: ADR coverage + per-ADR tests, size limits, toolchain pins (ADR 0021-0023)
+        run: >-
+          cargo test -p guardrail-tests
+          --test adr --test adr_0021_commit_convention --test adr_0022_agent_config
+          --test adr_0023_size_and_toolchain
+
+      - name: Agent config (ADR 0022)
+        run: python3 scripts/guardrails/agent-config-check.py .

@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.23.4 <23"
+  },
   "description": "player.soulaudio.co: the download page for Soul Audio Player.",
   "scripts": {
     "stage": "node scripts/fetch-release.mjs && node scripts/copy-assets.mjs",

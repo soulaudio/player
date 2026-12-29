@@ -38,6 +38,9 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'
         - 'hashicorp/setup-terraform@v4.0.1'
+    '.github/workflows/ci-guardrails.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/ci-infrastructure.yml':
         - 'actions/checkout@v7.0.1'
         - 'hashicorp/setup-terraform@v4.0.1'
@@ -62,7 +65,9 @@ workflows:
         - 'hashicorp/setup-terraform@v4.0.1'
     '.github/workflows/ci-verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
-    '.github/workflows/pr-title.yml': []
+    '.github/workflows/pr-title.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'swatinem/rust-cache@v2.9.3'
 dependencies:
     'actions/attest-build-provenance@v4.2.2':
         ref: 'v4.2.2'

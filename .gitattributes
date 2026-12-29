@@ -1,5 +1,5 @@
 # Store text as LF and check it out as LF everywhere, so shell scripts keep
-# working on every platform (a CRLF `scripts/commit-msg.sh` breaks `sh`).
+# working on every platform (a CRLF `scripts/check-em-dashes.sh` breaks `sh`).
 * text=auto eol=lf
 *.sh text eol=lf
 

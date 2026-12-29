@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.23.4 <23"
+  },
   "description": "Admin control-plane UI for Soul Audio Server, embedded in the binary and served at /admin.",
   "scripts": {
     "dev": "vite",

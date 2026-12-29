@@ -6,5 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+# commit_msg.rs reads docs/guardrails/commit-vectors.json.
+serde_json = "1"
+
 [lints]
 workspace = true

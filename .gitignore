@@ -25,9 +25,11 @@
 *.key
 *.key.pub
 
-# Agent / tooling scratch (Claude worktrees + skills, Playwright MCP). Never
-# commit these.
-/.claude/
+# Agent / tooling scratch: personal Claude Code overrides, local agent worktrees,
+# Playwright MCP output. The rest of .claude/ is shared agent config and is
+# committed (ADR 0022, docs/guardrails/agent-config.md).
+/.claude/settings.local.json
+/.claude/worktrees/
 /.playwright-mcp/
 
 # Internal working notes, kept out of the published repo: agent-written design

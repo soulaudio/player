@@ -1,8 +1,11 @@
 name: PR - Title
 
-# The repo squash-merges, so the PR title becomes the commit subject. Enforce
-# the same policy the local `commit-msg` hook does: Conventional Commits + a
-# clean history (no tool-attribution). Self-contained: no third-party action.
+# The repo squash-merges, so the PR title becomes the commit on main. Check it
+# with the same checker as the local `commit-msg` hook (xtask/src/commit_msg.rs,
+# ADR 0021): a Conventional Commit header, max 90 characters, no AI attribution.
+# The trailing issue key ` (KEY-12)` is optional here (KEY_OPTIONAL=1): this is a
+# public repo and outside contributors have no key. The job name is kept stable
+# in case it is a required status check.
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
@@ -15,24 +18,16 @@ jobs:
     name: conventional + clean
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
       - name: Validate PR title
         env:
           TITLE: ${{ github.event.pull_request.title }}
+          KEY_OPTIONAL: "1"
         run: |
-          set -eu
           echo "PR title: $TITLE"
-
-          # 1. No AI / attribution references ("ai" only as a whole word).
-          if printf '%s' "$TITLE" | grep -iqE 'claude|anthropic|co-?authored|generated with|🤖|(^|[^[:alnum:]])ai([^[:alnum:]]|$)'; then
-            echo "::error::PR title must not mention Claude / Anthropic / AI / co-author."
-            exit 1
-          fi
-
-          # 2. Conventional Commits.
-          if ! printf '%s' "$TITLE" | grep -qE '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .+'; then
-            echo "::error::PR title must be a Conventional Commit, e.g. 'feat(app): add gapless toggle'."
-            echo "::error::Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert."
-            exit 1
-          fi
-
-          echo "OK"
+          cargo xtask check-pr-title "$TITLE"

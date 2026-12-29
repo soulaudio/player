@@ -170,11 +170,11 @@ dfu-core = "0.11"
 # linked transitively through nusb; this makes it nameable so firmware_flash can hold
 # a runtime for the DFU phase. rt-multi-thread matches the runtime it builds.
 tokio = { version = "1", features = ["rt-multi-thread"] }
-# The shared device vendor USB protocol (#105). TEMPORARY local path dep for the
-# device-manager end-to-end bring-up (Phase 2c): before this branch merges the
-# crate moves to its shared home (soulaudio/core or a dedicated repo) and this
-# becomes a git dependency. Device side lives in the listener repo.
-soul-usb-protocol = { path = "D:/dev/soulaudio/listener/.claude/worktrees/feat+usb-device-identity/dap/usb-protocol" }
+# The shared device vendor USB protocol (#105): one golden-tested wire contract for the
+# firmware (device side) and this host. It lives in the listener repo
+# (`dap/usb-protocol`), pinned to the commit that landed it on listener's main
+# (soulaudio/listener#113). Bump the rev deliberately, together with the firmware.
+soul-usb-protocol = { git = "https://github.com/soulaudio/listener", rev = "1c2ce73bd0d29cba4a38dc75126d04c91e96b61a" }
 
 # On Windows, also pull in the WASAPI exclusive / bit-perfect output backend.
 # Cargo unions features across this and the base dependency, so the host builds

@@ -6103,6 +6103,7 @@ dependencies = [
 [[package]]
 name = "soul-usb-protocol"
 version = "0.1.0"
+source = "git+https://github.com/soulaudio/listener?rev=1c2ce73bd0d29cba4a38dc75126d04c91e96b61a#1c2ce73bd0d29cba4a38dc75126d04c91e96b61a"
 
 [[package]]
 name = "soul-window-icon"

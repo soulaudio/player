@@ -146,6 +146,30 @@ library. A scan of a read-only library creates and modifies nothing under the
 library root (no `.soulidx/` lock or journal appears there): scan state is the
 app's, the user's files are the user's.
 
+## Library sources: folders and platform handles
+
+A configured source is a `SourceRef` (`crates/soul-player-host/src/source_ref.rs`):
+a folder path (desktop) or an opaque platform handle (an Android SAF tree URI or
+MediaStore entry, an iOS bookmark) with a stable `id`, a replaceable `token` and
+a display `label`.
+
+- **Handles resolve to a path at scan time.** The `SourceResolver` port (injected
+  with `PlayerHandle::with_resolver`, default `PathResolver`: paths only) turns a
+  handle into a local root on the scan thread, so core's path-based scanner is
+  unchanged. A handle that does not resolve lists as an unavailable source; the
+  other sources still scan. A refreshed token (a stale iOS bookmark) replaces the
+  old one in the configured set (`PlayerHandle::source_refs`).
+- **Identity follows the handle, not the root.** Scan state is written under
+  `SourceRef::key()`: the path itself for a folder (so every existing record is
+  found unchanged), `soul-source:<scheme>:<id>` for a handle. A handle whose root
+  moves between launches keeps its `source_uid`; core's move reconciliation keeps
+  its track uids, and playlists resolve by `TrackRef`.
+- **Handles are not watched.** The live watcher covers folder sources only; the
+  mobile heads call `PlayerHandle::rescan_handles()` on app foreground.
+- **Path-free bytes.** `TrackSource::open_reader` opens a track's bytes without a
+  path (the default opens `path_of`); `open_decoder` decodes them when a source
+  has no path.
+
 ## Migration roadmap (logic → core)
 
 The goal is for all **reusable** logic to live in `soul-audio-core` (where it can

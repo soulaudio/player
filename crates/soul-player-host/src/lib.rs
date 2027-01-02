@@ -23,6 +23,7 @@ const _: () = assert!(
 );
 
 pub mod analyzer;
+pub mod app_dirs;
 // Bake the Listener's on-SD catalog (`.soulidx` + `art.blob`) for an imported tree,
 // reusing the shared scan+bake pipeline (#51). The firmware reads this instead of
 // walking the FAT.
@@ -448,10 +449,7 @@ fn same_root(a: &Path, b: &Path) -> bool {
 /// across launches but is understood by the OS as reclaimable, unlike the
 /// config dir the app's settings live in.
 fn remote_cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("soul-audio-player")
-        .join("remote-cache")
+    app_dirs::get().cache_or_temp().join("remote-cache")
 }
 
 /// Seconds since the Unix epoch, for timestamping a [`RemoteHealth`] probe

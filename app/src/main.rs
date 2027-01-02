@@ -7558,7 +7558,7 @@ fn flush_on_exit(s: &mut State) {
 
 /// Dispatch an OS media-control event (routed from the media-session thread onto
 /// the main thread), resolving relative seeks against the live playback position.
-pub(crate) fn apply_media_event(s: &mut State, tx: &mut Tx, event: souvlaki::MediaControlEvent) {
+pub(crate) fn apply_media_event(s: &mut State, tx: &mut Tx, event: media_session::SessionEvent) {
     use media_session::SessionAction;
     match media_session::map_event(event, s.position_secs, s.duration_secs) {
         Some(SessionAction::Command(cmd)) => s.host.send(cmd),
@@ -7571,7 +7571,7 @@ pub(crate) fn apply_media_event(s: &mut State, tx: &mut Tx, event: souvlaki::Med
 /// Bring the window to the user: MPRIS `Raise`, sent when someone clicks the
 /// player's name in a media applet (GNOME's media controls, KDE's, waybar …).
 ///
-/// Worth implementing rather than ignoring because souvlaki advertises
+/// Worth implementing rather than ignoring because the MPRIS adapter advertises
 /// `CanRaise = true` unconditionally, the desktop is *told* the player can be
 /// raised, so dropping the event makes a control that looks live do nothing.
 ///
@@ -7592,7 +7592,7 @@ pub(crate) fn apply_media_event(s: &mut State, tx: &mut Tx, event: souvlaki::Med
 /// including an Xwayland session, `focus_window()` works and the window comes
 /// forward; and `show()` un-hides a window that was put away to the tray on
 /// every backend. The alternative is a control the desktop is *told* is live
-/// (souvlaki hardcodes `CanRaise = true`) that provably does nothing at all.
+/// (the MPRIS adapter hardcodes `CanRaise = true`) that provably does nothing at all.
 fn raise_window() {
     let Ok(guard) = WINDOW.lock() else {
         return;
@@ -7707,7 +7707,7 @@ fn feed_media_session(s: &mut State) {
 }
 
 /// The window's native handle as an `isize` (Windows HWND) for the media session's
-/// SMTC; `None` on macOS/Linux, where souvlaki needs no handle.
+/// SMTC; `None` on macOS/Linux, where the session needs no handle.
 #[cfg(target_os = "windows")]
 fn window_hwnd(wh: &rune::WindowHandle) -> Option<isize> {
     wh.with_raw_handle(|handle| match handle.as_raw() {
@@ -8475,7 +8475,7 @@ pub fn run() -> anyhow::Result<()> {
         .modifier_keys()
         // System-wide transport hotkeys (fire even when the window is unfocused).
         // Dedicated hardware media keys + OS "Now Playing" controls are a separate
-        // integration (souvlaki), these are user-reachable chords in the meantime.
+        // integration (MPRIS/SMTC), these are user-reachable chords in the meantime.
         .global_shortcut("ctrl+alt+space", |s: &mut State, _: &mut Tx| {
             s.host.send(Command::TogglePlay);
         })
@@ -8536,15 +8536,15 @@ pub fn run() -> anyhow::Result<()> {
                     return;
                 };
                 started = true;
-                // Keep the handle so `flush_on_exit` can read the final geometry.
-                // Set it synchronously (a queued `ah.update` from `on_ready` may not
-                // apply before exit), via a static since the exit hooks get only
-                // `&mut State`.
+                // Keep the handle so `flush_on_exit` can read the final geometry. Set it
+                // synchronously (a queued `ah.update` from `on_ready` may not apply before
+                // exit), via a static since the exit hooks get only `&mut State`.
                 if let Ok(mut w) = WINDOW.lock() {
                     *w = Some(wh.clone());
                 }
                 let hwnd = window_hwnd(wh);
-                if let Some(tx) = media_session::spawn(ah.clone(), tray_host.clone(), hwnd) {
+                let port = media_session::desktop(hwnd);
+                if let Some(tx) = media_session::spawn(port, ah.clone(), tray_host.clone()) {
                     ah.update(move |s: &mut State, _tx: &mut Tx| s.media_tx = Some(tx));
                 }
                 // The tray must stay alive for the app's lifetime (dropping it

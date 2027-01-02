@@ -5,7 +5,7 @@
 //! while they listen in the background.
 //!
 //! On Windows we build a `ToastGeneric` payload and show it through the WinRT
-//! `ToastNotificationManager` on the `windows` crate souvlaki already compiled
+//! `ToastNotificationManager` on the `windows` crate the media session already compiled
 //! for SMTC, no extra notification crate, no second `windows` version, no
 //! `unsafe`. Windows only renders toasts whose AppUserModelID it knows, so we
 //! register one under `HKCU` at startup ([`register_identity`]).

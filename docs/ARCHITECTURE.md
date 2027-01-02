@@ -51,6 +51,7 @@ untouched file bytes. See [SERVER.md](SERVER.md).
 | Service stays memory-safe | `unsafe_code = "forbid"` | root `Cargo.toml` `[workspace.lints.rust]` |
 | The GUI stack lives only in the UI head | separate `deny.app.toml` (GUI crates allowed there only) | `deny.app.toml`, used by `app`'s `cargo deny` run |
 | UI → host → service → core direction | Cargo path/dep graph (a reverse edge won't compile) | `Cargo.toml` manifests |
+| The OS media session (Now Playing, media keys) is a port: `MediaSessionPort`, with `souvlaki` as the desktop adapter only | `cargo test` guardrail test | `app/src/media_session/`; `crates/guardrail-tests/tests/media_session_port.rs` |
 | Editing a playlist does not mutate the active queue (the queue is a decoupled snapshot) | `cargo test` architecture tests | `app` `views/playlist_detail.rs` (`editing_a_playing_playlist_does_not_mutate_the_queue`, `removing_...`) |
 
 Keep the `FORBIDDEN` list in the architecture test in sync with `deny.toml`'s

@@ -5,13 +5,11 @@
 //! fixed-width `views::sidebar` (Library/Settings nav, `views::queue`,
 //! `views::player` panel) on the left, and the routed main area, the
 //! `views::library` track list or `views::settings`, filling the rest.
+//!
+//! This file is the LIBRARY root (`[lib]` in Cargo.toml): [`run`] is the whole app. Each
+//! platform has its own thin entry that calls it; the desktop one is `desktop_main.rs`,
+//! which also owns the bin-only attributes (Windows subsystem, `dhat-heap` profiling allocator).
 #![forbid(unsafe_code)]
-// Release builds are a Windows GUI-subsystem binary: double-clicking the exe (or
-// launching it from a Start-menu / taskbar shortcut) must not flash a console window.
-// Debug builds keep the default console subsystem so a dev run still prints to the
-// terminal with no ceremony. A terminal invocation of the release exe still gets its
-// output via `soul_window_icon::attach_parent_console()` at the top of `main`.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[macro_use]
 extern crate rust_i18n;
@@ -29,16 +27,10 @@ i18n!("locales", fallback = "en");
 #[global_allocator]
 static PROFILE_PROBE: alloc_probe::Counting = alloc_probe::Counting;
 
-// Heap-profiler allocator, compiled in ONLY under `--features dhat-heap` (and never in a test
-// build, which uses the counting probe above). It writes `dhat-heap.json` on a clean quit via
-// `dhat_flush` in the `on_quit` hook; `SOUL_DHAT_SECS` auto-quits for a headless capture. Safe:
-// `dhat::Alloc` is a safe type and the profiler is created/dropped through safe calls, so the
-// crate stays unsafe-free. See docs/perf.md "Memory (RAM) profiling".
-#[cfg(all(not(test), feature = "dhat-heap"))]
-#[global_allocator]
-static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
+// The `dhat-heap` allocator lives in `desktop_main.rs` (a library must not pick the global
+// allocator for every binary that links it); the profiler it feeds is driven from here.
 
-/// Holds the live heap [`dhat::Profiler`] (created at the top of `main`) so the `on_quit` hook
+/// Holds the live heap [`dhat::Profiler`] (created at the top of [`run`]) so the `on_quit` hook
 /// can drop it, which is what writes `dhat-heap.json`. A `Mutex<Option<_>>` because rune
 /// fast-exits from inside the event loop (it never returns from `run()`), so the profiler can
 /// only be flushed from a hook, not by `main` returning.
@@ -7453,13 +7445,17 @@ pub(crate) fn desktop_id() -> &'static str {
         .as_str()
 }
 
+/// The desktop binary's name (`[[bin]] name`); a library has no `CARGO_BIN_NAME`, so it is
+/// spelled out here and `desktop_main.rs` tests it against the real one.
+pub const DESKTOP_BIN_NAME: &str = "soul-audio-player";
+
 /// The pure half of [`desktop_id`], split out so the fallback is testable
 /// without mutating the process environment (which is racy across threads, and
 /// `unsafe` as of the 2024 edition).
 fn resolve_desktop_id(flatpak_id: Option<&str>) -> String {
     match flatpak_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),
-        None => env!("CARGO_BIN_NAME").to_string(),
+        None => DESKTOP_BIN_NAME.to_string(),
     }
 }
 
@@ -8089,7 +8085,8 @@ pub(crate) fn reset_all_keybinds(s: &mut State) {
 mod scenes;
 pub(crate) use scenes::*;
 
-fn main() -> anyhow::Result<()> {
+/// Run the app: the body of every platform entry's `main` (desktop: `desktop_main.rs`).
+pub fn run() -> anyhow::Result<()> {
     // Start heap profiling FIRST (before any app allocation) when built with `--features
     // dhat-heap`, so `dhat::Alloc` captures everything. Flushed in the `on_quit` hook.
     #[cfg(all(not(test), feature = "dhat-heap"))]

@@ -5,7 +5,8 @@ Architecture and the layer diagram: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
 ## Layers (top depends on bottom only, ADR 0017)
 
 1. `app/`: the Rune UI head (native GPU UI, nightly, its own workspace). It renders and drives
-   `PlayerHandle`. No playback or library logic (ADR 0002).
+   `PlayerHandle`. No playback or library logic (ADR 0002). It is a library (`run()` in
+   `src/main.rs`) with one thin entry per platform; the desktop one is `src/desktop_main.rs`.
 2. `crates/soul-player-host/`: the waist. Picks the audio sink, owns the live library, fans
    backend events out, device (DAP) operations. Its own workspace (cpal lives here).
 3. `crates/soul-player-backend/`: headless desktop logic (std): folder scan, actor lifecycle,

@@ -1,7 +1,7 @@
 //! `cargo xtask perf --tier <pr|nightly|all> [--local]`: runs a whole perf
 //! tier with one command so local runs and CI runs are identical. A tier is
 //! one or more `cargo test --release <filter> -- --ignored --nocapture`
-//! invocations against the `app` workspace's `soul-audio-player` binary, where
+//! invocations against the `app` workspace's library tests (`--lib`), where
 //! `filter` is a substring match on the `bench_pr_*` / `bench_nightly_*`
 //! test names declared under `app/src/perf/` (see that module's doc comment
 //! for the `PERF <area>/<name> <metric>=<value>` line format and gating
@@ -112,8 +112,7 @@ fn run_filter(filter: &str, local: bool) -> Result<u64, String> {
         "test",
         "-p",
         "soul-player-rune",
-        "--bin",
-        "soul-audio-player",
+        "--lib",
         "--release",
         filter,
         "--",

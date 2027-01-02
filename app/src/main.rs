@@ -8,7 +8,7 @@
 //!
 //! This file is the LIBRARY root (`[lib]` in Cargo.toml): [`run`] is the whole app. Each
 //! platform has its own thin entry that calls it; the desktop one is `desktop_main.rs`,
-//! which also owns the bin-only attributes (Windows subsystem, release global allocator).
+//! which also owns the bin-only attributes (Windows subsystem, `dhat-heap` profiling allocator).
 #![forbid(unsafe_code)]
 
 #[macro_use]
@@ -7445,13 +7445,13 @@ pub(crate) fn desktop_id() -> &'static str {
         .as_str()
 }
 
-/// The pure half of [`desktop_id`], split out so the fallback is testable
-/// without mutating the process environment (which is racy across threads, and
-/// `unsafe` as of the 2024 edition).
 /// The desktop binary's name (`[[bin]] name`); a library has no `CARGO_BIN_NAME`, so it is
 /// spelled out here and `desktop_main.rs` tests it against the real one.
 pub const DESKTOP_BIN_NAME: &str = "soul-audio-player";
 
+/// The pure half of [`desktop_id`], split out so the fallback is testable
+/// without mutating the process environment (which is racy across threads, and
+/// `unsafe` as of the 2024 edition).
 fn resolve_desktop_id(flatpak_id: Option<&str>) -> String {
     match flatpak_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => id.to_string(),

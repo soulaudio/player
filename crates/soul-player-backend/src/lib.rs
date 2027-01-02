@@ -40,6 +40,7 @@ pub mod library;
 pub mod loudness;
 pub mod lyrics_dto;
 pub mod metadata;
+mod track_source;
 pub mod types;
 
 #[cfg(test)]

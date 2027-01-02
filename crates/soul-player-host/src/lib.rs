@@ -57,6 +57,9 @@ mod media_remote; // Task 2 fills this in; declare it now so the crate layout is
 // protocol a second time just to prove a downloaded track decodes.
 pub mod remote;
 mod sink;
+mod source_ref;
+use source_ref::{FolderConfig, HandleRoots, apply_refreshed, dedup_configs};
+pub use source_ref::{PathResolver, ResolvedRoot, SourceRef, SourceResolver};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -409,34 +412,6 @@ fn path_under(path: &Path, root: &Path) -> bool {
                     }
                 }
             },
-        }
-    }
-}
-
-/// Whether two configured roots are the SAME path, compared the way the watcher
-/// matches events ([`path_under`]): component-wise, and case-insensitively on
-/// Windows (whose filesystem is). Source dedup / remove / enable must use this
-/// rather than raw `PathBuf` equality, or they disagree with the watcher: on
-/// Windows `C:\Music` and `C:\music` would otherwise be two sources (same files
-/// scanned twice, two slots), and a differently-cased `remove_folder` /
-/// `set_folder_enabled` would silently no-op.
-fn same_root(a: &Path, b: &Path) -> bool {
-    let mut ac = a.components();
-    let mut bc = b.components();
-    loop {
-        match (ac.next(), bc.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) => {
-                let same = if cfg!(windows) {
-                    x.as_os_str().eq_ignore_ascii_case(y.as_os_str())
-                } else {
-                    x == y
-                };
-                if !same {
-                    return false;
-                }
-            }
-            _ => return false, // different length → different root
         }
     }
 }
@@ -908,15 +883,6 @@ pub fn available_memory_bytes() -> Option<u64> {
     (avail > 0).then_some(avail)
 }
 
-/// One configured source: a root path plus whether the user has it enabled.
-/// Stored (deduped, in order) so an enabled flag, like an unavailable root,
-/// survives re-scans and reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FolderConfig {
-    path: PathBuf,
-    enabled: bool,
-}
-
 struct Inner {
     mode: SinkMode,
     player: Mutex<Option<AudioPlayer>>,
@@ -943,6 +909,10 @@ struct Inner {
     /// including any that are currently disabled or unavailable, so a source is
     /// never lost to a transient outage or a toggle.
     folders: Mutex<Vec<FolderConfig>>,
+    /// The platform port that turns a handle source into a local root (desktop: paths only).
+    resolver: Mutex<Arc<dyn SourceResolver>>,
+    /// The roots handle sources resolved to, refreshed at the start of every scan.
+    handle_roots: Mutex<HandleRoots>,
     /// The cancel flag of the scan currently running (or last run). A new rescan installs a
     /// fresh flag and sets the old one, so an in-flight scan aborts and releases the store
     /// lock promptly instead of blocking the config change that superseded it; an explicit
@@ -1376,6 +1346,8 @@ impl PlayerHandle {
                 last_remap: Mutex::new(None),
                 subscribers: Mutex::new(Vec::new()),
                 folders: Mutex::new(Vec::new()),
+                resolver: Mutex::new(Arc::new(PathResolver)),
+                handle_roots: Mutex::new(HandleRoots::default()),
                 scan_cancel: Mutex::new(None),
                 last_sources: Mutex::new(Vec::new()),
                 store: Mutex::new(LibraryStore::new()),
@@ -1416,6 +1388,35 @@ impl PlayerHandle {
     pub fn with_persister(self, persister: Arc<dyn ScanStatePersister>) -> Self {
         *self.inner.persister.lock().expect("persister mutex") = persister;
         self
+    }
+
+    /// Inject the platform [`SourceResolver`] for handle sources (default
+    /// [`PathResolver`]: plain paths only). Set it once, at startup.
+    #[must_use]
+    pub fn with_resolver(self, resolver: Arc<dyn SourceResolver>) -> Self {
+        *self.inner.resolver.lock().expect("resolver mutex") = resolver;
+        self
+    }
+
+    /// The scan-state persister, writing each handle root's state under the
+    /// handle's key ([`SourceRef::key`]); folder roots pass through unchanged.
+    fn persister(&self) -> Arc<dyn ScanStatePersister> {
+        let raw = Arc::clone(&self.inner.persister.lock().expect("persister mutex"));
+        let cfg = self.inner.folders.lock().expect("folders mutex").clone();
+        let roots = self.inner.handle_roots.lock().expect("handle_roots mutex");
+        roots.keyed(raw, &cfg)
+    }
+
+    /// Resolve every handle source (on the scan thread), recording its root, and
+    /// write any refreshed token back to the configured set.
+    fn resolve_sources(&self, cfg: Vec<FolderConfig>) -> Vec<FolderConfig> {
+        let resolver = Arc::clone(&self.inner.resolver.lock().expect("resolver mutex"));
+        let mut roots = self.inner.handle_roots.lock().expect("handle_roots mutex");
+        let (cfg, refreshed) = roots.resolve(&*resolver, cfg);
+        if refreshed {
+            apply_refreshed(&mut self.inner.folders.lock().expect("folders mutex"), &cfg);
+        }
+        cfg
     }
 
     /// Scan `dir` into a `Library`, swap it in, and start playing from track 0.
@@ -1467,17 +1468,17 @@ impl PlayerHandle {
         Ok(up)
     }
 
-    /// The enabled **and currently reachable** source roots, in config order, the
-    /// set a scan actually reads. Availability is checked at the ROOT so a transient
-    /// outage skips the whole source rather than purging it file-by-file.
+    /// The enabled **and currently reachable** folder roots, in config order: the
+    /// set the live watcher covers and a burst is scoped to. Handle sources are not
+    /// watched (they rescan on app foreground, [`rescan_handles`](Self::rescan_handles)).
     fn enabled_reachable_roots(&self) -> Vec<PathBuf> {
-        self.inner
-            .folders
-            .lock()
-            .expect("folders mutex")
+        let folders = self.inner.folders.lock().expect("folders mutex");
+        folders
             .iter()
-            .filter(|f| f.enabled && f.path.is_dir())
-            .map(|f| f.path.clone())
+            .filter_map(|f| match &f.source {
+                SourceRef::Path(p) if f.enabled && p.is_dir() => Some(p.clone()),
+                _ => None,
+            })
             .collect()
     }
 
@@ -1597,16 +1598,23 @@ impl PlayerHandle {
             .preview_library
             .lock()
             .expect("preview_library mutex") = None;
+        // Each source's root (a handle resolves here, on the scan thread; `None` when
+        // it did not resolve, so it lists as unavailable without failing the rest).
+        let cfg = self.resolve_sources(cfg);
+        let roots: Vec<Option<PathBuf>> = {
+            let hr = self.inner.handle_roots.lock().expect("handle_roots mutex");
+            cfg.iter().map(|f| hr.root_of(&f.source)).collect()
+        };
         // The enabled + reachable subset of the configured set, in configured order:
         // what the store actually re-reads (it decides scoped-vs-full reuse itself).
         let to_scan: Vec<PathBuf> = cfg
             .iter()
-            .filter(|f| f.enabled && f.path.is_dir())
-            .map(|f| f.path.clone())
+            .zip(&roots)
+            .filter_map(|(f, r)| r.clone().filter(|r| f.enabled && r.is_dir()))
             .collect();
         // The FULL configured set (disabled / offline roots included): the store keeps
         // a configured-but-unscanned root's cache warm and retires only the rest.
-        let configured: HashSet<PathBuf> = cfg.iter().map(|f| f.path.clone()).collect();
+        let configured: HashSet<PathBuf> = roots.iter().flatten().cloned().collect();
         // Resolve the extraction parallelism for the current indexing mode. Copy the
         // mode out of the lock first: the initial sample can sleep ~200 ms and we
         // don't want to block a concurrent mode change.
@@ -1637,12 +1645,7 @@ impl PlayerHandle {
             .iter()
             .map(|(k, v)| (*k, (*v).into()))
             .collect();
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
+        let persister = self.persister();
         // The scan is stale if the configured set changed since `cfg` was snapshotted:
         // the store checks this right before it mutates and discards the scan if so (a
         // source was added / removed / toggled since, triggering its OWN authoritative
@@ -1856,23 +1859,23 @@ impl PlayerHandle {
         // listed too, with 0 tracks, so the caller can render and re-enable them.
         let local_sources: Vec<SourceStatus> = cfg
             .iter()
-            .map(|f| {
-                let available = f.path.is_dir();
-                let track_count = if f.enabled && available {
-                    counts
+            .zip(&roots)
+            .map(|(f, root)| {
+                let root = root.as_ref().filter(|r| r.is_dir());
+                let track_count = match root {
+                    Some(root) if f.enabled => counts
                         .iter()
-                        .find(|(r, _)| *r == f.path)
-                        .map_or(0, |(_, n)| *n)
-                } else {
-                    0
+                        .find(|(r, _)| r == root)
+                        .map_or(0, |(_, n)| *n),
+                    _ => 0,
                 };
                 SourceStatus {
-                    path: f.path.clone(),
+                    path: f.source.key(),
                     enabled: f.enabled,
-                    available,
+                    available: root.is_some(),
                     track_count,
                     kind: SourceKind::Local {
-                        path: f.path.clone(),
+                        path: f.source.key(),
                     },
                     remote: None,
                     index_skew: None,
@@ -1994,12 +1997,7 @@ impl PlayerHandle {
                 _ => *last = Some(now),
             }
         }
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
+        let persister = self.persister();
         std::thread::spawn(move || {
             for (root, meta) in roots_meta {
                 persister.persist_metadata(&root, &meta);
@@ -2018,12 +2016,7 @@ impl PlayerHandle {
             .lock()
             .expect("store mutex")
             .caches_snapshot();
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
+        let persister = self.persister();
         *self
             .inner
             .last_metadata_flush
@@ -2043,16 +2036,12 @@ impl PlayerHandle {
     /// what is playing; re-scanning re-bakes, so compound ids can shift and the
     /// caller should re-queue from the returned views if it wants.
     pub fn set_sources(&self, entries: &[(PathBuf, bool)]) -> anyhow::Result<WatchUpdate> {
-        let mut set: Vec<FolderConfig> = Vec::with_capacity(entries.len());
-        for (p, en) in entries {
-            if !set.iter().any(|f| same_root(&f.path, p)) {
-                set.push(FolderConfig {
-                    path: p.clone(),
-                    enabled: *en,
-                });
-            }
-        }
-        *self.inner.folders.lock().expect("folders mutex") = set;
+        self.set_source_refs(&source_ref::path_refs(entries))
+    }
+
+    /// [`set_sources`](Self::set_sources) for any [`SourceRef`] (folders and handles).
+    pub fn set_source_refs(&self, entries: &[(SourceRef, bool)]) -> anyhow::Result<WatchUpdate> {
+        self.configure_source_refs(entries);
         self.rescan()
     }
 
@@ -2064,15 +2053,12 @@ impl PlayerHandle {
     /// deduped preserving order (first occurrence of a path wins). Touches only the
     /// configured set, not the library, the caches, or the watcher.
     pub fn configure_sources(&self, entries: &[(PathBuf, bool)]) {
-        let mut set: Vec<FolderConfig> = Vec::with_capacity(entries.len());
-        for (p, en) in entries {
-            if !set.iter().any(|f| same_root(&f.path, p)) {
-                set.push(FolderConfig {
-                    path: p.clone(),
-                    enabled: *en,
-                });
-            }
-        }
+        self.configure_source_refs(&source_ref::path_refs(entries));
+    }
+
+    /// [`configure_sources`](Self::configure_sources) for any [`SourceRef`].
+    pub fn configure_source_refs(&self, entries: &[(SourceRef, bool)]) {
+        let set = dedup_configs(entries.iter().map(|(s, en)| (s, *en)));
         *self.inner.folders.lock().expect("folders mutex") = set;
     }
 
@@ -2218,56 +2204,58 @@ impl PlayerHandle {
         Ok(())
     }
 
-    /// Reconcile the configured-source set to exactly `roots` (deduped, preserving
-    /// order), **without scanning**. The **enabled flag** of any path already
-    /// configured is **preserved**; a newly-introduced path defaults to enabled.
-    /// Paths absent from `roots` are dropped. Split out from [`set_folders`] so the
+    /// Reconcile the configured-source set to exactly `refs` (deduped, preserving
+    /// order), **without scanning**. The **enabled flag** of any source already
+    /// configured is **preserved**; a newly-introduced one defaults to enabled.
+    /// Sources absent from `refs` are dropped. Split out from [`set_folders`] so the
     /// streaming add path can update the set and then run a STREAMING rescan.
-    fn reconcile_folder_set(&self, roots: &[PathBuf]) {
+    fn reconcile_source_set(&self, refs: &[SourceRef]) {
         let prev = self.inner.folders.lock().expect("folders mutex").clone();
-        let mut set: Vec<FolderConfig> = Vec::with_capacity(roots.len());
-        for r in roots {
-            if !set.iter().any(|f| same_root(&f.path, r)) {
-                let enabled = prev
-                    .iter()
-                    .find(|f| same_root(&f.path, r))
-                    .is_none_or(|f| f.enabled);
-                set.push(FolderConfig {
-                    path: r.clone(),
-                    enabled,
-                });
-            }
-        }
+        let set = dedup_configs(refs.iter().map(|r| {
+            let old = prev.iter().find(|f| f.source.same(r));
+            (r, old.is_none_or(|f| f.enabled))
+        }));
         *self.inner.folders.lock().expect("folders mutex") = set;
     }
 
-    /// Reconcile the configured-source set to exactly `roots` (deduped, preserving
-    /// order), then [`rescan`](Self::rescan). The **enabled flag** of any path
-    /// already configured is **preserved**; a newly-introduced path defaults to
-    /// enabled. Paths absent from `roots` are dropped.
+    /// Reconcile the configured-source set to exactly the folders `roots` (deduped,
+    /// preserving order), then [`rescan`](Self::rescan). The **enabled flag** of any
+    /// path already configured is **preserved**; a newly-introduced path defaults to
+    /// enabled. Sources absent from `roots` (handles included) are dropped.
     ///
     /// Does **not** change playback, see [`set_sources`](Self::set_sources) for
     /// the re-bake caveat.
     pub fn set_folders(&self, roots: &[PathBuf]) -> anyhow::Result<WatchUpdate> {
-        self.reconcile_folder_set(roots);
+        let refs: Vec<SourceRef> = roots.iter().cloned().map(SourceRef::Path).collect();
+        self.reconcile_source_set(&refs);
         self.rescan()
+    }
+
+    /// The configured set plus `source` (unchanged if already configured),
+    /// refusing a genuinely new source at [`MAX_SOURCES`] before it can push the
+    /// scan's MultiCatalog past its slot cap and panic the scan thread.
+    fn with_added(&self, source: &SourceRef) -> anyhow::Result<Vec<SourceRef>> {
+        let mut set: Vec<SourceRef> = self.source_refs().into_iter().map(|(s, _)| s).collect();
+        if !set.iter().any(|s| s.same(source)) {
+            anyhow::ensure!(
+                self.source_count() < MAX_SOURCES,
+                "cannot add another source: the maximum of {MAX_SOURCES} sources is already configured"
+            );
+            set.push(source.clone());
+        }
+        Ok(set)
     }
 
     /// Add `dir` to the configured set (no-op if already configured, preserving
     /// its flag) and re-aggregate. A freshly-added source is enabled by default.
     pub fn add_folder(&self, dir: &Path) -> anyhow::Result<WatchUpdate> {
-        let mut set = self.watched_folders();
-        let dir = dir.to_path_buf();
-        if !set.iter().any(|p| same_root(p, &dir)) {
-            // A genuinely new source: refuse before it can push the scan's MultiCatalog past
-            // its slot cap and panic the scan thread.
-            anyhow::ensure!(
-                self.source_count() < MAX_SOURCES,
-                "cannot add another source: the maximum of {MAX_SOURCES} sources is already configured"
-            );
-            set.push(dir);
-        }
-        self.set_folders(&set)
+        self.add_source_ref(&SourceRef::Path(dir.to_path_buf()))
+    }
+
+    /// [`add_folder`](Self::add_folder) for any [`SourceRef`] (folders and handles).
+    pub fn add_source_ref(&self, source: &SourceRef) -> anyhow::Result<WatchUpdate> {
+        self.reconcile_source_set(&self.with_added(source)?);
+        self.rescan()
     }
 
     /// Like [`add_folder`](Self::add_folder), but STREAMING: as the newly-added
@@ -2283,25 +2271,34 @@ impl PlayerHandle {
         dir: &Path,
         on_partial: &mut dyn FnMut(Vec<TrackView>),
     ) -> anyhow::Result<WatchUpdate> {
-        let mut set = self.watched_folders();
-        let dir = dir.to_path_buf();
-        if !set.iter().any(|p| same_root(p, &dir)) {
-            anyhow::ensure!(
-                self.source_count() < MAX_SOURCES,
-                "cannot add another source: the maximum of {MAX_SOURCES} sources is already configured"
-            );
-            set.push(dir);
-        }
-        self.reconcile_folder_set(&set);
+        self.reconcile_source_set(&self.with_added(&SourceRef::Path(dir.to_path_buf()))?);
         self.rescan_sources_streaming(on_partial)
     }
 
     /// Remove `dir` from the configured set (no-op if not configured) and
-    /// re-aggregate.
+    /// re-aggregate. A handle source is addressed by its listed path (its key).
     pub fn remove_folder(&self, dir: &Path) -> anyhow::Result<WatchUpdate> {
-        let mut set = self.watched_folders();
-        set.retain(|p| !same_root(p, dir));
-        self.set_folders(&set)
+        self.remove_where(|s| s.matches_path(dir))
+    }
+
+    /// [`remove_folder`](Self::remove_folder) for any [`SourceRef`]; a handle is
+    /// [released](SourceResolver::release) first.
+    pub fn remove_source_ref(&self, source: &SourceRef) -> anyhow::Result<WatchUpdate> {
+        self.remove_where(|s| s.same(source))
+    }
+
+    fn remove_where(&self, gone: impl Fn(&SourceRef) -> bool) -> anyhow::Result<WatchUpdate> {
+        let resolver = Arc::clone(&self.inner.resolver.lock().expect("resolver mutex"));
+        let mut set: Vec<SourceRef> = self.source_refs().into_iter().map(|(s, _)| s).collect();
+        set.retain(|s| {
+            let remove = gone(s);
+            if remove && s.is_handle() {
+                resolver.release(s);
+            }
+            !remove
+        });
+        self.reconcile_source_set(&set);
+        self.rescan()
     }
 
     /// Flip the enabled flag of the configured source at `dir` (no-op if `dir`
@@ -2309,11 +2306,42 @@ impl PlayerHandle {
     /// its tracks from the library but keeps the source listed, so it can be
     /// re-enabled without re-adding it.
     pub fn set_folder_enabled(&self, dir: &Path, enabled: bool) -> anyhow::Result<WatchUpdate> {
+        self.set_enabled_where(|s| s.matches_path(dir), enabled)
+    }
+
+    /// [`set_folder_enabled`](Self::set_folder_enabled) for any [`SourceRef`].
+    pub fn set_source_ref_enabled(
+        &self,
+        source: &SourceRef,
+        enabled: bool,
+    ) -> anyhow::Result<WatchUpdate> {
+        self.set_enabled_where(|s| s.same(source), enabled)
+    }
+
+    fn set_enabled_where(
+        &self,
+        hit: impl Fn(&SourceRef) -> bool,
+        enabled: bool,
+    ) -> anyhow::Result<WatchUpdate> {
         {
             let mut g = self.inner.folders.lock().expect("folders mutex");
-            if let Some(f) = g.iter_mut().find(|f| same_root(&f.path, dir)) {
+            if let Some(f) = g.iter_mut().find(|f| hit(&f.source)) {
                 f.enabled = enabled;
             }
+        }
+        self.rescan()
+    }
+
+    /// Rescan when a handle source is configured (its root is re-resolved and
+    /// re-read): the app calls this on foreground, since handles are not watched.
+    /// With no handle configured it returns the current state without scanning.
+    pub fn rescan_handles(&self) -> anyhow::Result<WatchUpdate> {
+        if !self.source_refs().iter().any(|(s, _)| s.is_handle()) {
+            return Ok(WatchUpdate {
+                views: self.views(),
+                sources: self.sources(),
+                remap: None,
+            });
         }
         self.rescan()
     }
@@ -2340,18 +2368,19 @@ impl PlayerHandle {
         let mut out = if !cached.is_empty() {
             cached
         } else {
+            let roots = self.inner.handle_roots.lock().expect("handle_roots mutex");
             self.inner
                 .folders
                 .lock()
                 .expect("folders mutex")
                 .iter()
                 .map(|f| SourceStatus {
-                    path: f.path.clone(),
+                    path: f.source.key(),
                     enabled: f.enabled,
-                    available: f.path.is_dir(),
+                    available: roots.reachable(&f.source).is_some(),
                     track_count: 0,
                     kind: SourceKind::Local {
-                        path: f.path.clone(),
+                        path: f.source.key(),
                     },
                     remote: None,
                     index_skew: None,
@@ -2497,13 +2526,19 @@ impl PlayerHandle {
 
     /// The configured source paths, in order, including any currently disabled or
     /// unavailable (so a source is never lost to a toggle or a transient outage).
+    /// A handle source lists as its [`key`](SourceRef::key).
     pub fn watched_folders(&self) -> Vec<PathBuf> {
-        self.inner
-            .folders
-            .lock()
-            .expect("folders mutex")
+        let folders = self.inner.folders.lock().expect("folders mutex");
+        folders.iter().map(|f| f.source.key()).collect()
+    }
+
+    /// The configured sources with their enabled flags, in order (a refreshed
+    /// handle token included, so the app can persist it).
+    pub fn source_refs(&self) -> Vec<(SourceRef, bool)> {
+        let folders = self.inner.folders.lock().expect("folders mutex");
+        folders
             .iter()
-            .map(|f| f.path.clone())
+            .map(|f| (f.source.clone(), f.enabled))
             .collect()
     }
 
@@ -3592,12 +3627,7 @@ impl PlayerHandle {
     pub fn purge_ghosts(&self, root: &Path, uids: &[u32]) -> Result<usize, RelinkFailure> {
         // The store owns the forget: it mutates the retained cache, persists the
         // shrunken identity, and rolls back (cache unchanged) on a persist failure.
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
+        let persister = self.persister();
         match self
             .inner
             .store
@@ -3673,12 +3703,7 @@ impl PlayerHandle {
         if !path_is_under(path, root) {
             return Err(RelinkFailure::OutsideRoot(path.to_path_buf()));
         }
-        let persister = self
-            .inner
-            .persister
-            .lock()
-            .expect("persister mutex")
-            .clone();
+        let persister = self.persister();
         // The store owns the cache edit + persist-before-publish + rebake: it mutates
         // the retained cache, persists the edited identity (rolling back on failure),
         // rebakes just this source, and rebuilds the published snapshot.
@@ -4261,6 +4286,7 @@ impl PlayerHandle {
     /// [`core_library_local`](Self::core_library_local) (local only, for the media store).
     fn local_source_blobs(&self) -> Vec<(PathBuf, IndexBlob)> {
         let folders = self.inner.folders.lock().expect("folders mutex").clone();
+        let roots = self.inner.handle_roots.lock().expect("handle_roots mutex");
         let have: HashMap<PathBuf, IndexBlob> = self
             .inner
             .store
@@ -4272,8 +4298,9 @@ impl PlayerHandle {
         folders
             .iter()
             // A disabled/offline folder with stale cached bytes must not leak back in.
-            .filter(|f| f.enabled && f.path.is_dir())
-            .filter_map(|f| have.get(&f.path).cloned().map(|b| (f.path.clone(), b)))
+            .filter(|f| f.enabled)
+            .filter_map(|f| roots.reachable(&f.source))
+            .filter_map(|r| have.get(&r).cloned().map(|b| (r, b)))
             .collect()
     }
 
@@ -4505,36 +4532,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_root_matches_the_watcher_component_wise_and_case_folds_on_windows() {
-        // Exact and component-boundary cases (so `rock` never matches `rockabilly`).
-        assert!(same_root(
-            Path::new("/music/rock"),
-            Path::new("/music/rock")
-        ));
-        assert!(!same_root(
-            Path::new("/music/rock"),
-            Path::new("/music/rockabilly")
-        ));
-        assert!(!same_root(Path::new("/music"), Path::new("/music/rock")));
-
-        #[cfg(windows)]
-        {
-            // Windows filesystem is case-insensitive, so these are the SAME root
-            // (matching `path_under`), not two sources.
-            assert!(same_root(Path::new(r"C:\Music"), Path::new(r"C:\music")));
-            assert!(same_root(
-                Path::new(r"C:\Music\Rock"),
-                Path::new(r"c:\MUSIC\rock")
-            ));
-        }
-        #[cfg(not(windows))]
-        {
-            // Case-sensitive off Windows.
-            assert!(!same_root(Path::new("/Music"), Path::new("/music")));
-        }
-    }
-
-    #[test]
     fn index_skew_names_which_side_needs_the_update() {
         let ours = soul_player_backend::library::INDEX_FORMAT_VERSION;
         assert_eq!(IndexSkew::of(Some(ours)), None);
@@ -4620,7 +4617,7 @@ mod tests {
         let mut f = h.inner.folders.lock().expect("folders");
         *f = (0..n)
             .map(|i| FolderConfig {
-                path: PathBuf::from(format!("/src{i}")),
+                source: SourceRef::Path(PathBuf::from(format!("/src{i}"))),
                 enabled: i % 2 == 0, // mix enabled/disabled: a disabled source still holds a slot
             })
             .collect();
@@ -5775,11 +5772,11 @@ mod tests {
         // the removed source. The staleness guard must skip the commit.
         let stale_cfg = vec![
             FolderConfig {
-                path: a.path().to_path_buf(),
+                source: SourceRef::Path(a.path().to_path_buf()),
                 enabled: true,
             },
             FolderConfig {
-                path: x.path().to_path_buf(),
+                source: SourceRef::Path(x.path().to_path_buf()),
                 enabled: true,
             },
         ];

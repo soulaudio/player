@@ -26,6 +26,7 @@ use soul_audio_import::{ScanCache, ScanProgress, SkippedGroup};
 use soul_audio_multicatalog::{MultiCatalog, pack, try_pack, unpack};
 use soul_audio_playlist::{PlaylistEntry, ResolvedPlaylist};
 
+pub use crate::track_source::TrackSource;
 use crate::types::{
     AlbumUidRef, ArtistCredit, TrackLocator, TrackLoudness, TrackSegment, TrackView,
 };
@@ -1249,68 +1250,6 @@ impl Library {
             }
             out
         })
-    }
-}
-
-/// Resolves a track id to a local file path for the loader. `Library` resolves
-/// it locally; a host-side adapter can resolve remote ids by fetching them.
-pub trait TrackSource: Send + Sync {
-    /// Resolve a track id to the local file path the loader should open, or `None`
-    /// when the id doesn't resolve (unknown, or an unavailable source).
-    fn path_of(&self, id: u32) -> Option<std::path::PathBuf>;
-
-    /// The tag-derived duration (seconds), used by the pump's Tick fallback when
-    /// the decoder itself can't report a length. Defaults to "unknown" so an
-    /// implementor only needs this when it has a cheaper-than-decoding answer.
-    fn duration_of(&self, _id: u32) -> Option<f64> {
-        None
-    }
-
-    /// The retag-stable audio content key for track `id` (`Catalog::audio_key`), the
-    /// key the hybrid-ReplayGain loudness cache is stamped under so a measurement
-    /// survives a move/rename and a metadata-only retag. Defaults to `None` for a
-    /// source that has no content key (a headless test stub).
-    fn audio_key(&self, _id: u32) -> Option<u64> {
-        None
-    }
-
-    /// The track ids that share `id`'s album (including `id`), for whole-album
-    /// loudness normalization. Empty when the source can't group by album (a remote
-    /// or stub source) or the id is unknown; the caller then falls back to per-track
-    /// gain. Called only off the hot path (an untagged album under Auto album mode).
-    fn album_members(&self, _id: u32) -> Vec<u32> {
-        Vec::new()
-    }
-
-    /// Open the decoder for track `id`, what the loader thread calls to build
-    /// the `OwnedDecoder` it hands to the pump. The default resolves
-    /// [`path_of`](Self::path_of) and opens the local file with
-    /// [`open_track`], all `Library` needs. A source that can decode bytes it
-    /// doesn't have sitting on local disk (a remote server, streamed over HTTP
-    /// Range) overrides this instead of materializing a path first, see
-    /// `soul_player_host::remote::RemoteLibrary::open_decoder`.
-    fn open_decoder(&self, id: u32) -> anyhow::Result<OwnedDecoder> {
-        let path = self
-            .path_of(id)
-            .ok_or_else(|| anyhow::anyhow!("no path for track id {id}"))?;
-        open_track(&path)
-    }
-
-    /// The sample range `id` plays within its shared image file, for a cue-sheet
-    /// virtual track. Defaults to `None` (an ordinary, whole-file track); only
-    /// `Library` overrides this (its tracks can be cue-sheet virtual tracks).
-    fn segment_of(&self, _id: u32) -> Option<TrackSegment> {
-        None
-    }
-
-    /// Open the decoder the loader hands to the pump for playback: a whole-file
-    /// [`PlaybackDecoder::Whole`] by default, via [`open_decoder`](Self::open_decoder).
-    /// `Library` overrides this to return [`PlaybackDecoder::Range`] for a
-    /// cue-sheet virtual track (one [`segment_of`](Self::segment_of) range of its
-    /// shared image file) instead of the whole file. A source whose tracks are
-    /// never segmented (a remote server) keeps this default.
-    fn open_playback(&self, id: u32) -> anyhow::Result<PlaybackDecoder> {
-        Ok(PlaybackDecoder::Whole(self.open_decoder(id)?))
     }
 }
 

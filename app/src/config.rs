@@ -25,6 +25,9 @@ use soul_player_host::format::{BandCfg, DspUnitCfg, ProfileCfg, ProfileSetCfg};
 
 use crate::views::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
 
+mod sources;
+pub use sources::*;
+
 /// A process-wide lock serialising tests that touch PROCESS-GLOBAL state, e.g.
 /// `update::AUTO_INSTALL` or another static a test flips and asserts. Config
 /// files need no lock: each test thread has its own config dir (see
@@ -192,6 +195,10 @@ struct Config {
     /// Paths (a subset of `sources`) the user has disabled. Absent in old configs
     /// → everything enabled. Storing the *disabled* subset keeps migration free.
     sources_disabled: Vec<String>,
+    /// Platform source handles (mobile). Never written while empty, so a desktop
+    /// config stays byte-identical to one written before the field existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_handles: Vec<sources::SourceHandle>,
     /// Managed-library destination folder (empty = unset). The write-path
     /// organizer copies / moves added files here.
     managed_library_path: String,
@@ -495,6 +502,7 @@ impl Default for Config {
             locale: "system".into(),
             nav_hidden: Vec::new(),
             sources_disabled: Vec::new(),
+            source_handles: Vec::new(),
             managed_library_path: String::new(),
             managed_library_template: "artist-album".into(),
             managed_library_strategy: "copy".into(),
@@ -777,61 +785,6 @@ fn migrate_legacy() -> Option<Config> {
 #[allow(dead_code)]
 pub fn load_sources() -> Vec<PathBuf> {
     load().sources.into_iter().map(PathBuf::from).collect()
-}
-
-/// Persist the watched folders. Only UTF-8-representable paths are saved, the
-/// rare non-UTF-8 path is skipped rather than corrupting the file. This plain
-/// source-list save carries no per-source enabled info, so it clears any stored
-/// disabled subset (everything becomes enabled) rather than stranding a stale
-/// flag; `save_sources_enabled` is the enabled-aware counterpart. Retained for
-/// back-compat (and exercised by the config tests).
-#[allow(dead_code)]
-pub fn save_sources(folders: &[PathBuf]) {
-    let mut cfg = load();
-    cfg.sources = folders
-        .iter()
-        .filter_map(|p| p.to_str().map(String::from))
-        .collect();
-    cfg.sources_disabled.clear();
-    save(&cfg);
-}
-
-/// The saved sources paired with their enabled flag. A path absent from
-/// `sources_disabled` (which includes every path in an old config written before
-/// the field existed) loads as enabled.
-///
-/// Remote server URLs are ignored: `sources` is the LOCAL watched-folder list, but
-/// an earlier bug persisted a remote's URL here too (its `SourceStatus.path` is the
-/// URL). Such an entry, restored as a local "folder", would never be a directory and
-/// would show as an offline, 0-track duplicate of the remote. Skipping anything that
-/// carries a URL scheme (`://`, which a filesystem path never does) heals an already-
-/// corrupted config on the next launch; remotes still reconnect from `config.remotes`.
-pub fn load_sources_with_enabled() -> Vec<(PathBuf, bool)> {
-    let cfg = load();
-    let disabled: std::collections::HashSet<&str> =
-        cfg.sources_disabled.iter().map(String::as_str).collect();
-    cfg.sources
-        .iter()
-        .filter(|s| !s.contains("://"))
-        .map(|s| (PathBuf::from(s), !disabled.contains(s.as_str())))
-        .collect()
-}
-
-/// Persist the sources together with their enabled flags: the full set goes to
-/// `sources`, and the disabled subset to `sources_disabled`. Only UTF-8 paths are
-/// saved (a non-UTF-8 path is skipped rather than corrupting the file).
-pub fn save_sources_enabled(entries: &[(PathBuf, bool)]) {
-    let mut cfg = load();
-    cfg.sources = entries
-        .iter()
-        .filter_map(|(p, _)| p.to_str().map(String::from))
-        .collect();
-    cfg.sources_disabled = entries
-        .iter()
-        .filter(|(_, en)| !en)
-        .filter_map(|(p, _)| p.to_str().map(String::from))
-        .collect();
-    save(&cfg);
 }
 
 /// The saved remote-source server URLs (empty if none), in the order they
@@ -2610,6 +2563,7 @@ mod tests {
             locale: "de".into(),
             nav_hidden: vec!["home".into()],
             sources_disabled: Vec::new(),
+            source_handles: Vec::new(),
             managed_library_path: "/music/managed".into(),
             managed_library_template: "flat".into(),
             managed_library_strategy: "move".into(),

@@ -1,0 +1,39 @@
+sources = [
+    "/music/a",
+    "/music/b",
+]
+remotes = []
+remotes_disabled = []
+theme = "system"
+active_theme = ""
+sidebar_width = 288.0
+sidebar_collapsed = false
+ui_zoom = 1.0
+locale = "system"
+nav_hidden = []
+sources_disabled = ["/music/b"]
+managed_library_path = ""
+managed_library_template = "artist-album"
+managed_library_strategy = "copy"
+eq_units = []
+eq_enabled = false
+eq_preamp = 0.0
+eq_bands = []
+indexing_mode = "auto"
+loudness_analysis = "throttled"
+profiles = []
+active_profile = 0
+album_year_source = "original"
+show_loudness_columns = true
+update_auto_check = true
+update_auto_install = false
+minimize_to_tray = false
+tray_hint_seen = false
+history_enabled = false
+radio_autoplay = false
+history_share_with_servers = false
+history_retention = "off"
+album_artists_only = false
+hide_device_manager = false
+metadata_default_dest = "overlay"
+metadata_embed_backup = true

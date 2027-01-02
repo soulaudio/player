@@ -4,24 +4,24 @@ version = "0.1.3"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+autobins = false # `src/main.rs` is the library root (`[lib]`), not an inferred bin
 description = "Rune (native GPU) UI head for Soul Audio Player, over soul-player-host."
 
 [[bin]]
-# The USER-VISIBLE name, and deliberately not the crate's. This name becomes
-# `/usr/bin/<name>`, the installed desktop entry's basename, the MPRIS bus name
-# (via `desktop_id()`'s fallback) and the .deb/AppImage/NSIS FILENAMES,
-# cargo-packager builds those from the main binary's name
+# The USER-VISIBLE name, deliberately not the crate's. It becomes `/usr/bin/<name>`, the
+# installed desktop entry's basename, the MPRIS bus name (via `desktop_id()`'s fallback) and
+# the .deb/AppImage/NSIS FILENAMES: cargo-packager builds those from the main binary's name
 # (`package/deb/mod.rs`: `format!("{}_{}_{}", config.main_binary_name()?, ..)`).
-#
-# It does NOT set the .deb's `Package:` field: that is the kebab-cased
-# `product-name` below, and has read `soul-audio-player` all along. Worth stating
-# because assuming otherwise produced a whole unnecessary package-transition
-# apparatus here before the published 0.4.2 .deb disproved it.
-#
-# "rune" is the internal name of this UI head, which means nothing to anyone
-# installing a music player, so it stays on the crate (`[package] name` above,
-# where only developers see it) and never reaches a package.
+# It does NOT set the .deb's `Package:` field: that is the kebab-cased `product-name` below,
+# and has read `soul-audio-player` all along (assuming otherwise once produced a whole
+# unnecessary package-transition apparatus, until the published 0.4.2 .deb disproved it).
+# "rune" is the internal name of this UI head, meaningless to anyone installing a music
+# player, so it stays on the crate (`[package] name`, seen only by developers).
 name = "soul-audio-player"
+path = "src/desktop_main.rs"
+
+[lib]
+# The app is a library (`pub fn run`), one thin entry per platform (desktop: the bin above).
 path = "src/main.rs"
 
 [workspace]

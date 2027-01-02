@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn docs_alongside_code_keep_the_code() {
         assert_eq!(
-            names(&["README.md", "app/src/main.rs"]).unwrap(),
+            names(&["README.md", "app/src/desktop_main.rs"]).unwrap(),
             vec!["app"]
         );
     }

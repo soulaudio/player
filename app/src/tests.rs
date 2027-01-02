@@ -7923,14 +7923,14 @@ fn desktop_identity_follows_the_flatpak_id_when_sandboxed() {
     );
     assert_eq!(
         resolve_desktop_id(None),
-        env!("CARGO_BIN_NAME"),
+        crate::DESKTOP_BIN_NAME,
         "outside, cargo-packager names the entry after the binary"
     );
     // An empty or whitespace-only value is not an identity. Falling through
     // to the binary name beats registering `org.mpris.MediaPlayer2.`, which
     // is not a legal bus name, so the session would fail to publish at all.
-    assert_eq!(resolve_desktop_id(Some("")), env!("CARGO_BIN_NAME"));
-    assert_eq!(resolve_desktop_id(Some("   ")), env!("CARGO_BIN_NAME"));
+    assert_eq!(resolve_desktop_id(Some("")), crate::DESKTOP_BIN_NAME);
+    assert_eq!(resolve_desktop_id(Some("   ")), crate::DESKTOP_BIN_NAME);
 }
 
 #[test]
@@ -22842,7 +22842,7 @@ fn building_the_state_leaves_the_global_locale_alone() {
 /// long the batch takes to decode, and the decoded resolution at the grid-THUMB tier vs the
 /// full-screen VIEWER tier, then a WARM re-request (should be a pure cache hit, ~0). A viewer stuck
 /// on the thumbnail (the bucket-collision bug) shows up as `thumb == full` dims for a large scan.
-/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --bin soul-audio-player scan_library_probe -- --ignored --nocapture`
+/// Run: `SOUL_SCAN_PROBE_DIR=E:/audio-library cargo test --lib scan_library_probe -- --ignored --nocapture`
 #[test]
 #[ignore = "manual: set SOUL_SCAN_PROBE_DIR to a real library path"]
 fn scan_library_probe() {
@@ -23001,7 +23001,7 @@ fn scan_library_probe() {
 /// Manual: decode specific image files DIRECTLY through core's `decode_local_image` (no library,
 /// no pool, no scan indexing), to isolate whether a huge source image decodes, fails, or is just
 /// slow. `None` means core rejected or failed it (size limit / decode error).
-/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --bin soul-audio-player decode_image_probe -- --ignored --nocapture`
+/// Run: `SOUL_DECODE_PROBE="C:/a.jpg;C:/b.png" cargo test --lib decode_image_probe -- --ignored --nocapture`
 #[test]
 #[ignore = "manual: set SOUL_DECODE_PROBE to ;-separated image paths"]
 fn decode_image_probe() {

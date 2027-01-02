@@ -20,15 +20,15 @@ const LOG_SUFFIX: &str = "log";
 /// Default level filter when `RUST_LOG` isn't set: our crate verbose in debug
 /// builds, INFO everywhere in release.
 ///
-/// The target is the BINARY target's name with hyphens underscored, not the
-/// package's, Cargo passes `--crate-name soul_audio_player` for `[[bin]] name =
-/// "soul-audio-player"` even though the package is still `soul-player-rune`. Getting
+/// The target is the LIBRARY crate's name (`soul_player_rune`, the package name
+/// underscored), where all app code lives; the `soul-audio-player` bin is only a thin
+/// entry that logs nothing itself. Getting
 /// this wrong costs nothing visible: an `EnvFilter` directive that matches no
 /// target is not an error, so every one of our own debug lines would simply
 /// stop appearing. `the_debug_filter_targets_this_crate` below pins it.
 fn default_filter() -> &'static str {
     if cfg!(debug_assertions) {
-        "soul_audio_player=debug,info"
+        "soul_player_rune=debug,info"
     } else {
         "info"
     }

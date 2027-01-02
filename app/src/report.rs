@@ -135,7 +135,8 @@ pub(crate) fn gather(audio_device: Option<String>) -> Diagnostics {
 /// GitHub issue URL, and open it in the browser for the user to review and submit.
 /// Does file I/O and spawns the browser, call it off the UI thread.
 pub(crate) fn open_issue(audio_device: Option<String>) {
-    let home = dirs::home_dir().map_or_default(|p| p.display().to_string());
+    let home = soul_player_host::app_dirs::get().home.as_ref();
+    let home = home.map_or_default(|p| p.display().to_string());
     let tail = redact_home(&crate::logging::read_recent_log(40), &home);
     let mut diag = gather(audio_device);
     diag.log_path = diag.log_path.map(|p| redact_home(&p, &home));

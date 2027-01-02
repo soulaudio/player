@@ -137,7 +137,7 @@ pub(crate) fn soul_player_dir() -> Option<PathBuf> {
 
 #[cfg(not(test))]
 pub(crate) fn soul_player_dir() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("soul-audio-player"))
+    soul_player_host::app_dirs::get().config.clone()
 }
 
 /// `<config>/soul-audio-player/config.toml`: the one settings file.

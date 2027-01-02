@@ -233,11 +233,8 @@ pub(crate) fn now_playing_cover(
 /// `%LOCALAPPDATA%`, where `%LOCALAPPDATA%\Soul Audio Player` is the per-user INSTALL dir, a
 /// cache there survives the uninstaller (the release e2e caught that).
 fn artwork_dir() -> Option<std::path::PathBuf> {
-    Some(
-        dirs::cache_dir()?
-            .join("soul-audio-player")
-            .join("now-playing"),
-    )
+    let cache = soul_player_host::app_dirs::get().cache.as_ref()?;
+    Some(cache.join("now-playing"))
 }
 
 /// Owned track metadata to publish (strings owned because `MediaMetadata` borrows).

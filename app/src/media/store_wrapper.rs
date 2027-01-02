@@ -602,9 +602,8 @@ impl MediaCache {
     /// user's real thumb cache.
     #[cfg(not(test))]
     fn cache_dir() -> std::path::PathBuf {
-        dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("soul-audio-player")
+        soul_player_host::app_dirs::get()
+            .cache_or_temp()
             .join("thumbs")
     }
     #[cfg(test)]

@@ -18,6 +18,8 @@
 static DHAT_ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn main() -> anyhow::Result<()> {
+    // Before anything reads a base dir: the desktop paths, over `dirs`.
+    soul_player_host::app_dirs::install(soul_player_host::app_dirs::AppDirs::desktop())?;
     soul_player_rune::run()
 }
 

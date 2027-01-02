@@ -234,8 +234,9 @@ pub(crate) fn now_playing_cover(
 /// cache there survives the uninstaller (the release e2e caught that).
 fn artwork_dir() -> Option<std::path::PathBuf> {
     Some(
-        dirs::cache_dir()?
-            .join("soul-audio-player")
+        soul_player_host::app_dirs::get()
+            .cache
+            .as_ref()?
             .join("now-playing"),
     )
 }

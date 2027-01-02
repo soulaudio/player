@@ -100,34 +100,11 @@ pub(crate) fn read_recent_log(max_lines: usize) -> String {
     current_log_file().map_or_default(|f| read_log_tail(&f, max_lines))
 }
 
-/// The per-OS directory for Soul Audio Player's log files: `%LOCALAPPDATA%\soul-audio-player\logs`
-/// (Windows, Local not Roaming), `~/Library/Logs/Soul Audio Player` (macOS), and
-/// `$XDG_STATE_HOME/soul-audio-player/logs` (Linux). `None` only if the base dir can't
-/// be resolved (a very unusual environment).
+/// The directory for Soul Audio Player's log files, from the app's base-dirs port
+/// (`soul_player_host::app_dirs`; the per-OS desktop paths are documented there). `None`
+/// only if the base dir can't be resolved (a very unusual environment).
 pub(crate) fn log_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(
-            dirs::home_dir()?
-                .join("Library")
-                .join("Logs")
-                .join("Soul Audio Player"),
-        )
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let base = dirs::state_dir().or_else(dirs::data_local_dir)?;
-        Some(base.join("soul-audio-player").join("logs"))
-    }
-    // Windows (and anything else): the Local, non-roaming app-data dir.
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Some(
-            dirs::data_local_dir()?
-                .join("soul-audio-player")
-                .join("logs"),
-        )
-    }
+    soul_player_host::app_dirs::get().logs.clone()
 }
 
 /// The last `max_lines` lines of the file at `path` (all of it if shorter), with

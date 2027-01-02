@@ -371,3 +371,28 @@ impl Sink for ConfigSink {
         Ok(())
     }
 }
+
+/// A minimal silent stereo 16-bit PCM WAV file of `frames` frames at `rate`.
+pub(crate) fn wav(rate: u32, frames: u32) -> Vec<u8> {
+    // Minimal silent stereo 16-bit WAV.
+    let channels: u16 = 2;
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
+    let data_len = frames * u32::from(block_align);
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&channels.to_le_bytes());
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&block_align.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    v.resize(v.len() + data_len as usize, 0);
+    v
+}
